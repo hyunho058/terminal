@@ -462,13 +462,28 @@ impl Perform for Performer<'_> {
             }
             return;
         }
-        // Private-marker CSIs (`>`/`<`/`=` — e.g. XTMODKEYS `CSI > 4 ; 2 m`) share
-        // their final byte with real commands (`m` with SGR), but we implement none
-        // of them. Ignore any such sequence rather than misparsing it as SGR — the
-        // bug this fixes: `CSI > 4 ; 2 m` set UNDERLINE (4) + DIM (2) permanently,
-        // painting the whole screen underlined. Same early-return shape as the `?`
-        // private-mode guard above.
-        if matches!(intermediates.first(), Some(&(b'>' | b'<' | b'='))) {
+        // Every arm below is a PLAIN CSI: none of them reads `intermediates`. A CSI
+        // that carries a private marker (`?`, `>`, `<`, `=`) or an intermediate byte
+        // (`SP`, `$`, `!`, …) is a different command that merely shares the final
+        // byte, so it must never reach them. Two bugs came from that fall-through:
+        // - XTMODKEYS `CSI > 4 ; 2 m` ran as SGR 4;2, latching UNDERLINE + DIM over
+        //   the whole screen;
+        // - the Kitty keyboard query `CSI ? u`, which Claude Code sends right after
+        //   its first frame, ran as SCORC and restored a cursor saved at launch. The
+        //   trust dialog's next relative-move redraw then landed 15 rows too high
+        //   (menu rows 16/17 drawn on rows 1/2, the second being the dialog's top
+        //   rule; specs/csi-private-marker-u).
+        // `CSI ? s`, `? r`, `? S`, `? m`, `$ u`, `$ r`, `SP @` and `SP A` were misread
+        // the same way. So only an intermediate-free CSI runs an arm, with one
+        // exception: DECSED / DECSEL (`CSI ? Ps J` / `CSI ? Ps K`) are ED / EL here,
+        // because this terminal has no protected cells. The exception needs `?` to be
+        // the SOLE intermediate.
+        //
+        // Placement rule: a command that legitimately carries an intermediate (e.g.
+        // a future DECSCUSR `CSI Ps SP q`) is dispatched ABOVE this guard, like the
+        // `?` h/l block, never as an arm below it, where it would never fire.
+        let selective_erase = intermediates == [b'?'] && matches!(action, 'J' | 'K');
+        if !intermediates.is_empty() && !selective_erase {
             return;
         }
         match action {
