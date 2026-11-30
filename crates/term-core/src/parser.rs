@@ -482,7 +482,7 @@ impl Perform for Performer<'_> {
         // Placement rule: a command that legitimately carries an intermediate (e.g.
         // a future DECSCUSR `CSI Ps SP q`) is dispatched ABOVE this guard, like the
         // `?` h/l block, never as an arm below it, where it would never fire.
-        let selective_erase = intermediates == [b'?'] && matches!(action, 'J' | 'K');
+        let selective_erase = intermediates == b"?" && matches!(action, 'J' | 'K');
         if !intermediates.is_empty() && !selective_erase {
             return;
         }
