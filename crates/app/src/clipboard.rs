@@ -123,7 +123,7 @@ fn read_clipboard_image_png() -> Option<Vec<u8>> {
 
 /// Read plain text from the general pasteboard, or `None` when it holds no string.
 /// Runs on the UI thread, mirroring `read_clipboard_image_png` (SD3).
-fn read_clipboard_string() -> Option<String> {
+pub(crate) fn read_clipboard_string() -> Option<String> {
     unsafe {
         let pb = NSPasteboard::generalPasteboard();
         let ns = pb.stringForType(NSPasteboardTypeString)?;

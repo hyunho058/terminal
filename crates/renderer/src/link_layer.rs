@@ -45,11 +45,64 @@ const ASCENT_RATIO: f32 = 0.8;
 /// The app-owned hover state the layer renders. Plain data — no GPU types, no winit.
 ///
 /// Exactly **one** span (D25): `link_at` resolves the cell under the pointer to at
-/// most one link, and only that link is ever lit.
+/// most one link, and only that link is ever lit. Since file-viewer T3 that span is a
+/// [`LitSpan`], so a resolved path rides here too — still one span, never both.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LinkModel {
-    /// The lit link, or `None` when nothing is hovered with ⌘ held.
-    pub span: Option<LinkSpan>,
+    /// The lit link or path, or `None` when nothing is hovered with ⌘ held.
+    pub span: Option<LitSpan>,
+}
+
+/// What a lit span opens on ⌘-click (file-viewer D2, D3): a URL, as `link_at` found it,
+/// or a path token already resolved to an existing regular file.
+///
+/// Resolved at **hover**, never at release — what is underlined is what opens (hyperlinks
+/// D19/D20). It lives here rather than in the app because the renderer may depend on
+/// term-core but not on the app, and the lit span rides on [`LinkHandle`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LitTarget {
+    /// The exact text of the link's cells, opened through `Opener` as before.
+    Url(String),
+    /// A resolved file, with the token's `:LINE[:COL]` suffix (1-based) when it had one.
+    File {
+        path: std::path::PathBuf,
+        line: Option<u32>,
+        col: Option<u32>,
+    },
+}
+
+/// One lit span and what it opens (file-viewer T3). `start`/`end` are inclusive
+/// `(col, row)` cells, exactly as [`LinkSpan`]'s, so the underline is drawn the same way
+/// whichever kind of target is lit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LitSpan {
+    pub start: (u16, u16),
+    pub end: (u16, u16),
+    pub target: LitTarget,
+}
+
+impl LitSpan {
+    /// Does the span cover `(col, row)` on a `cols`-wide grid? The same linear-range
+    /// test as [`LinkSpan::contains`], so a wrapped span covers the tail of its first
+    /// row and the head of its second with no gap, whichever kind of target it lights.
+    pub fn contains(&self, col: u16, row: u16, cols: u16) -> bool {
+        let cols = cols.max(1) as u64;
+        let idx = row as u64 * cols + col as u64;
+        let s = self.start.1 as u64 * cols + self.start.0 as u64;
+        let e = self.end.1 as u64 * cols + self.end.0 as u64;
+        idx >= s && idx <= e
+    }
+}
+
+/// A URL `link_at` found lights its own cells and opens its own text, unchanged.
+impl From<LinkSpan> for LitSpan {
+    fn from(span: LinkSpan) -> Self {
+        LitSpan {
+            start: span.start,
+            end: span.end,
+            target: LitTarget::Url(span.url),
+        }
+    }
 }
 
 /// A cloneable write handle the app keeps to push the lit span (D15). The layer
@@ -59,13 +112,13 @@ pub struct LinkHandle(Rc<RefCell<LinkModel>>);
 
 impl LinkHandle {
     /// Light `span` from the next frame on; `None` clears the affordance.
-    pub fn set_span(&self, span: Option<LinkSpan>) {
+    pub fn set_span(&self, span: Option<LitSpan>) {
         self.0.borrow_mut().span = span;
     }
 
     /// The lit span, if any. The app reads this at button-release to decide what to
     /// open — "open what is lit" (D19) is one handle read, not a second resolve.
-    pub fn span(&self) -> Option<LinkSpan> {
+    pub fn span(&self) -> Option<LitSpan> {
         self.0.borrow().span.clone()
     }
 
@@ -133,7 +186,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> 
 /// both halves (R3.3) — membership is the span's own linear-range test, so no cell
 /// between the two ends is skipped. Split out so it is testable with no GPU.
 fn link_instances(
-    span: Option<&LinkSpan>,
+    span: Option<&LitSpan>,
     snapshot: &GridSnapshot,
     cell: [f32; 2],
     left_inset: f32,
@@ -379,7 +432,7 @@ mod tests {
         // R3.1: `see ` then a 21-char URL → 21 rects, at the grid's own underline
         // geometry, offset by the insets.
         let s = snap(40, 3, "see https://example.com/a now");
-        let span = link_at(&s, 8, 0).expect("resolves");
+        let span = LitSpan::from(link_at(&s, 8, 0).expect("resolves"));
         let inst = link_instances(Some(&span), &s, [8.0, 16.0], 40.0, 24.0);
         assert_eq!(inst.len(), 21);
 
@@ -397,7 +450,7 @@ mod tests {
         // R3.1: identical geometry to the grid's SGR-4 pass and to preedit — a link
         // and a shell-emitted underline must be indistinguishable.
         let s = snap(20, 2, "https://a.com/x");
-        let span = link_at(&s, 3, 0).expect("resolves");
+        let span = LitSpan::from(link_at(&s, 3, 0).expect("resolves"));
         for ch in [8.0_f32, 16.0, 30.0] {
             let inst = link_instances(Some(&span), &s, [7.0, ch], 0.0, 0.0);
             assert_eq!(
@@ -426,7 +479,7 @@ mod tests {
     fn a_wrapped_span_underlines_both_rows_with_no_gap() {
         // R3.3: the 18-col wrap from the resolver's own tests.
         let s = snap(18, 4, "https://example.com/pull/9 done");
-        let span = link_at(&s, 3, 0).expect("resolves");
+        let span = LitSpan::from(link_at(&s, 3, 0).expect("resolves"));
         assert_eq!(span.start, (0, 0));
         assert_eq!(span.end, (7, 1));
         let inst = link_instances(Some(&span), &s, [8.0, 16.0], 0.0, 0.0);
@@ -456,7 +509,7 @@ mod tests {
         // Red foreground for the URL.
         t.advance(b"\x1b[31mhttps://a.com/x\x1b[0m");
         let s = t.snapshot();
-        let span = link_at(&s, 3, 0).expect("resolves");
+        let span = LitSpan::from(link_at(&s, 3, 0).expect("resolves"));
         let inst = link_instances(Some(&span), &s, [8.0, 16.0], 0.0, 0.0);
         let cell = s.cell(0, 0).expect("cell");
         let [r, g, b] = crate::glyph_color(cell);
@@ -466,19 +519,19 @@ mod tests {
 
     #[test]
     fn the_handle_carries_at_most_one_span() {
-        // R3.5: the model is `Option<LinkSpan>`, and a later write replaces the
+        // R3.5: the model is `Option<LitSpan>`, and a later write replaces the
         // earlier one rather than accumulating.
         let s = snap(40, 3, "https://a.com/x and https://b.com/y");
         let (_, handle) = LinkLayer::new();
         assert!(!handle.is_lit());
         assert_eq!(handle.span(), None);
 
-        let first = link_at(&s, 3, 0).expect("first resolves");
+        let first = LitSpan::from(link_at(&s, 3, 0).expect("first resolves"));
         handle.set_span(Some(first.clone()));
         assert!(handle.is_lit());
         assert_eq!(handle.span(), Some(first));
 
-        let second = link_at(&s, 22, 0).expect("second resolves");
+        let second = LitSpan::from(link_at(&s, 22, 0).expect("second resolves"));
         handle.set_span(Some(second.clone()));
         assert_eq!(handle.span(), Some(second), "replaced, not accumulated");
 
@@ -491,7 +544,7 @@ mod tests {
         // D15: the app writes and the layer reads through one Rc.
         let s = snap(40, 3, "https://a.com/x");
         let (layer, handle) = LinkLayer::new();
-        let span = link_at(&s, 3, 0).expect("resolves");
+        let span = LitSpan::from(link_at(&s, 3, 0).expect("resolves"));
         handle.set_span(Some(span.clone()));
         assert_eq!(
             layer.handle.span(),
@@ -501,14 +554,50 @@ mod tests {
     }
 
     #[test]
+    fn a_lit_path_underlines_its_cells_exactly_as_a_url_would() {
+        // file-viewer T3: the underline reads only `start`/`end`, so a resolved path
+        // (suffix included) draws the same rule a URL over the same cells would.
+        let s = snap(40, 2, "see src/x.rs:12:5 now");
+        let file = LitSpan {
+            start: (4, 0),
+            end: (16, 0),
+            target: LitTarget::File {
+                path: "/w/src/x.rs".into(),
+                line: Some(12),
+                col: Some(5),
+            },
+        };
+        let url = LitSpan {
+            target: LitTarget::Url("x".into()),
+            ..file.clone()
+        };
+        let a = link_instances(Some(&file), &s, [8.0, 16.0], 0.0, 0.0);
+        let b = link_instances(Some(&url), &s, [8.0, 16.0], 0.0, 0.0);
+        assert_eq!(a.len(), 13, "`src/x.rs:12:5` is 13 cells");
+        assert_eq!(a[0].rect[0], 4.0 * 8.0);
+        assert_eq!(a[12].rect[0], 16.0 * 8.0);
+        let rects = |v: &[RectInstance]| v.iter().map(|i| i.rect).collect::<Vec<_>>();
+        assert_eq!(rects(&a), rects(&b));
+    }
+
+    #[test]
+    fn a_url_span_converts_with_its_cells_and_text_unchanged() {
+        let s = snap(40, 2, "see https://a.com/x now");
+        let link = link_at(&s, 6, 0).expect("resolves");
+        let lit = LitSpan::from(link.clone());
+        assert_eq!((lit.start, lit.end), (link.start, link.end));
+        assert_eq!(lit.target, LitTarget::Url(link.url));
+    }
+
+    #[test]
     fn a_span_off_the_visible_grid_yields_no_instances() {
         // Defensive: a span held from a taller grid must not index outside the
         // snapshot after a resize.
         let s = snap(20, 2, "hi");
-        let stale = LinkSpan {
+        let stale = LitSpan {
             start: (0, 9),
             end: (5, 9),
-            url: "https://a.com/x".into(),
+            target: LitTarget::Url("https://a.com/x".into()),
         };
         assert!(link_instances(Some(&stale), &s, [8.0, 16.0], 0.0, 0.0).is_empty());
     }

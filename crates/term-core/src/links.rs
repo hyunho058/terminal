@@ -7,6 +7,10 @@
 //! mechanically guarantees D20 ("what is underlined is exactly what opens") — there
 //! is no second code path that could drift.
 //!
+//! A second entry point, [`path_at`] (spec `file-viewer`, D2), finds a file-path
+//! token under a cell over the same soft-wrapped run. It is a tokenizer only: it
+//! never touches the filesystem, and its rules are listed on the function itself.
+//!
 //! GPU-free and window-free (C4): a `GridSnapshot` is the only input, so every rule
 //! below is unit-testable with no display, no PTY, and no event loop.
 //!
@@ -282,6 +286,152 @@ fn is_valid(url: &[char], run: &[char], scheme_len: usize, hostile_cut: bool) ->
         None => rest,
     };
     !authority.is_empty() && !authority.contains(&'@')
+}
+
+/// A file-path token under a cell (spec `file-viewer`, D2): the cells it occupies,
+/// the path those cells spell, and an optional `:LINE[:COL]` suffix split off it.
+///
+/// `start`/`end` are **inclusive** viewport `(col, row)` coordinates in reading order,
+/// exactly as in [`LinkSpan`], and may span rows when the token soft-wrapped. The span
+/// covers the suffix too, so the whole of `src/x.rs:12:5` is underlined while `path`
+/// is only `src/x.rs`.
+///
+/// Nothing here says the path exists: [`path_at`] is pure and never touches the
+/// filesystem. Resolution is the app's job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathSpan {
+    pub start: (u16, u16),
+    pub end: (u16, u16),
+    /// The token with its `:LINE[:COL]` suffix removed (or the whole token when it has
+    /// no valid suffix — `src/x.rs:0` stays `src/x.rs:0`).
+    pub path: String,
+    /// `LINE` from a `:LINE` or `:LINE:COL` suffix; always ≥ 1 when present.
+    pub line: Option<u32>,
+    /// `COL` from a `:LINE:COL` suffix; present only together with `line`.
+    pub col: Option<u32>,
+}
+
+/// Resolve the cell at `(col, row)` to the path-shaped token covering it, or `None`
+/// (spec `file-viewer`, D2).
+///
+/// The rules, in the order they apply:
+///
+/// 1. **Scope**: the same soft-wrapped run [`link_at`] reads ([`wrap_run`]), so a
+///    wrapped path is stitched back together and wide-char spacers are skipped.
+/// 2. **Token**: the maximal run of characters around the queried cell that are not
+///    whitespace, control characters, quotes, backticks, `<>`, `()`, `[]` or `{}`.
+/// 3. **Trim**: trailing `.,;:!?` are removed, iteratively.
+/// 4. **Suffix**: a trailing `:LINE` or `:LINE:COL` (ASCII decimal, `LINE` ≥ 1)
+///    is split off into `line`/`col`; the span still covers it.
+/// 5. **Candidate**: what remains is a path only if it contains `/` or contains a `.`
+///    past its first character. (D2's third clause, "starts with `~/`", is implied
+///    by the first and so needs no test of its own.)
+/// 6. **Cover**: the trimmed span must contain the queried cell, so the `,` after
+///    `src/x.rs,` resolves to nothing.
+///
+/// Off-grid coordinates and double-width spacer cells return `None`. Pure: no
+/// filesystem access, and the same snapshot and coordinates always give the same value.
+pub fn path_at(snap: &GridSnapshot, col: u16, row: u16) -> Option<PathSpan> {
+    if col >= snap.cols || row >= snap.rows {
+        return None;
+    }
+    if snap.cell(col, row).is_none_or(|c| c.is_continuation()) {
+        return None;
+    }
+
+    let (chars, coords) = wrap_run(snap, row);
+    let target = coords.iter().position(|&c| c == (col, row))?;
+    if is_path_break(chars[target]) {
+        return None;
+    }
+
+    let mut start = target;
+    while start > 0 && !is_path_break(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = target + 1;
+    while end < chars.len() && !is_path_break(chars[end]) {
+        end += 1;
+    }
+    let end = start + trim_path_end(&chars[start..end]);
+    // The queried cell was trimmed away (or the token was all punctuation).
+    if target >= end {
+        return None;
+    }
+
+    let token = &chars[start..end];
+    let (path_len, line, line_col) = split_line_col(token);
+    let path = &token[..path_len];
+    if !is_path_candidate(path) {
+        return None;
+    }
+    Some(PathSpan {
+        start: coords[start],
+        end: coords[end - 1],
+        path: path.iter().collect(),
+        line,
+        col: line_col,
+    })
+}
+
+/// Whether `c` ends a path token (D2): whitespace, a control character, a quote, a
+/// backtick, or one of `<>()[]{}`.
+fn is_path_break(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c,
+            '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}'
+        )
+}
+
+/// Iteratively strip trailing `.,;:!?` from a path token, returning the new length.
+fn trim_path_end(token: &[char]) -> usize {
+    let mut k = token.len();
+    while k > 0 && matches!(token[k - 1], '.' | ',' | ';' | ':' | '!' | '?') {
+        k -= 1;
+    }
+    k
+}
+
+/// Split a trailing `:LINE` or `:LINE:COL` off `token`, returning the path's length
+/// and the parsed numbers.
+///
+/// `LINE` must be ≥ 1; a suffix whose `LINE` is 0 (or that overflows `u32`) is not
+/// split at all, so `src/x.rs:0` keeps its whole text as the path. `COL` carries no
+/// lower bound of its own (D2 bounds only `LINE`).
+fn split_line_col(token: &[char]) -> (usize, Option<u32>, Option<u32>) {
+    let whole = (token.len(), None, None);
+    let Some((colon, last)) = trailing_number(token) else {
+        return whole;
+    };
+    match trailing_number(&token[..colon]) {
+        Some((first_colon, line)) if line >= 1 => (first_colon, Some(line), Some(last)),
+        Some(_) => whole,
+        None if last >= 1 => (colon, Some(last), None),
+        None => whole,
+    }
+}
+
+/// If `s` ends in `:` followed by one or more ASCII digits, the index of that `:` and
+/// the number. `None` when there is no such suffix or the number overflows `u32`.
+fn trailing_number(s: &[char]) -> Option<(usize, u32)> {
+    let mut k = s.len();
+    while k > 0 && s[k - 1].is_ascii_digit() {
+        k -= 1;
+    }
+    if k == s.len() || k == 0 || s[k - 1] != ':' {
+        return None;
+    }
+    let n = s[k..].iter().collect::<String>().parse().ok()?;
+    Some((k - 1, n))
+}
+
+/// D2's candidate rule: the path contains `/`, or a `.` somewhere past its first
+/// character. `~/…` contains `/`, so it needs no clause of its own; `.bashrc`'s only
+/// `.` is its first character, so it is not a candidate.
+fn is_path_candidate(path: &[char]) -> bool {
+    path.contains(&'/') || path.get(1..).is_some_and(|rest| rest.contains(&'.'))
 }
 
 #[cfg(test)]
@@ -644,5 +794,256 @@ mod tests {
             t.take_command_end().is_none(),
             "OSC 8 raises no command end"
         );
+    }
+
+    // ---- path_at (spec `file-viewer`, D2) ----
+
+    /// The path resolved at `(col, row)`, if any.
+    fn path_str(s: &GridSnapshot, col: u16, row: u16) -> Option<String> {
+        path_at(s, col, row).map(|p| p.path)
+    }
+
+    /// The column of the first occurrence of `needle` in an ASCII `line`.
+    fn col_of(line: &str, needle: &str) -> u16 {
+        line.find(needle).expect("needle present") as u16
+    }
+
+    #[test]
+    fn path_token_resolves_at_every_cell_it_covers_and_nowhere_else() {
+        let line = "see src/x.rs now";
+        let s = snap(40, 3, line);
+        let want = PathSpan {
+            start: (4, 0),
+            end: (11, 0),
+            path: "src/x.rs".into(),
+            line: None,
+            col: None,
+        };
+        for c in 4..=11 {
+            assert_eq!(path_at(&s, c, 0).as_ref(), Some(&want), "col {c}");
+        }
+        for c in [0, 1, 2, 3, 12, 13, 15, 16, 39] {
+            assert!(path_at(&s, c, 0).is_none(), "col {c}");
+        }
+    }
+
+    #[test]
+    fn every_delimiter_splits_a_path_token() {
+        for (open, close) in [
+            ('"', '"'),
+            ('\'', '\''),
+            ('`', '`'),
+            ('<', '>'),
+            ('(', ')'),
+            ('[', ']'),
+            ('{', '}'),
+        ] {
+            // The delimiter sits *inside* a longer run, so only a split can explain
+            // the result — not whitespace around it.
+            let line = format!("a{open}src/x.rs{close}b");
+            let s = snap(40, 3, &line);
+            let span = path_at(&s, 5, 0).unwrap_or_else(|| panic!("in {line:?}"));
+            assert_eq!(span.path, "src/x.rs", "in {line:?}");
+            assert_eq!((span.start, span.end), ((2, 0), (9, 0)), "in {line:?}");
+            assert!(
+                path_at(&s, 1, 0).is_none(),
+                "the delimiter itself: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_punctuation_is_trimmed_from_a_path_iteratively() {
+        for tail in [".", ",", ";", ":", "!", "?", "...", ",;:!?."] {
+            let line = format!("src/x.rs{tail}");
+            let s = snap(40, 3, &line);
+            let span = path_at(&s, 4, 0).unwrap_or_else(|| panic!("in {line:?}"));
+            assert_eq!(span.path, "src/x.rs", "in {line:?}");
+            assert_eq!(span.end, (7, 0), "in {line:?}");
+            // The trimmed cells are not part of the span, so they resolve to nothing.
+            assert!(path_at(&s, 8, 0).is_none(), "in {line:?}");
+        }
+        // Only *trailing* punctuation: an inner `.` and `:` stay.
+        let s = snap(40, 3, "a.b:c/d");
+        assert_eq!(path_str(&s, 0, 0).as_deref(), Some("a.b:c/d"));
+    }
+
+    #[test]
+    fn a_token_that_is_all_punctuation_is_not_a_path() {
+        let s = snap(40, 3, "x ... y");
+        for c in 2..=4 {
+            assert!(path_at(&s, c, 0).is_none(), "col {c}");
+        }
+    }
+
+    #[test]
+    fn the_candidate_rule() {
+        for (line, want) in [
+            ("Makefile", None),
+            (".bashrc", None),
+            ("error", None),
+            ("12:5", None),
+            ("Makefile:12", None),
+            ("notes.txt", Some("notes.txt")),
+            ("a.b", Some("a.b")),
+            ("~/b/c.toml", Some("~/b/c.toml")),
+            ("~/bin", Some("~/bin")),
+            ("src/main", Some("src/main")),
+            ("/tmp", Some("/tmp")),
+            ("./x", Some("./x")),
+            (".config/x", Some(".config/x")),
+        ] {
+            let s = snap(40, 3, line);
+            assert_eq!(path_str(&s, 0, 0).as_deref(), want, "for {line:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_col_suffix_is_split_off_and_covered() {
+        let line = "at src/x.rs:12:5 here";
+        let s = snap(40, 3, line);
+        let span = path_at(&s, col_of(line, "x."), 0).expect("resolves");
+        assert_eq!(span.path, "src/x.rs");
+        assert_eq!(span.line, Some(12));
+        assert_eq!(span.col, Some(5));
+        assert_eq!(span.start, (3, 0));
+        assert_eq!(span.end, (col_of(line, "5"), 0), "the span ends on the 5");
+        // A cell inside the suffix resolves to the same span.
+        assert_eq!(path_at(&s, col_of(line, "12"), 0), Some(span));
+    }
+
+    #[test]
+    fn a_line_suffix_alone_gives_no_col() {
+        let s = snap(40, 3, "src/x.rs:12");
+        let span = path_at(&s, 0, 0).expect("resolves");
+        assert_eq!(
+            (span.path.as_str(), span.line, span.col),
+            ("src/x.rs", Some(12), None)
+        );
+        assert_eq!(span.end, (10, 0));
+    }
+
+    #[test]
+    fn a_zero_line_is_not_a_suffix() {
+        for (line, path) in [
+            ("src/x.rs:0", "src/x.rs:0"),
+            ("src/x.rs:0:5", "src/x.rs:0:5"),
+            ("src/x.rs:00", "src/x.rs:00"),
+        ] {
+            let s = snap(40, 3, line);
+            let span = path_at(&s, 0, 0).expect("resolves");
+            assert_eq!(span.path, path, "for {line:?}");
+            assert_eq!((span.line, span.col), (None, None), "for {line:?}");
+        }
+        // LINE 1 is the smallest that splits.
+        let s = snap(40, 3, "src/x.rs:1");
+        assert_eq!(path_at(&s, 0, 0).and_then(|p| p.line), Some(1));
+    }
+
+    #[test]
+    fn only_line_is_bounded_below() {
+        // D2 bounds LINE ≥ 1 and says nothing about COL.
+        let s = snap(40, 3, "src/x.rs:3:0");
+        let span = path_at(&s, 0, 0).expect("resolves");
+        assert_eq!(
+            (span.path.as_str(), span.line, span.col),
+            ("src/x.rs", Some(3), Some(0))
+        );
+    }
+
+    #[test]
+    fn suffix_edge_shapes() {
+        for (line, path, ln, cl) in [
+            // Trimming runs first, so a trailing `:` does not hide the suffix.
+            ("src/x.rs:12:", "src/x.rs", Some(12), None),
+            ("src/x.rs:12:5.", "src/x.rs", Some(12), Some(5)),
+            // An overflowing number is not a suffix.
+            ("src/x.rs:99999999999", "src/x.rs:99999999999", None, None),
+            // Three numbers: the last two split, the first stays in the path.
+            ("src/x.rs:1:2:3", "src/x.rs:1", Some(2), Some(3)),
+            // A non-numeric segment ends the suffix search.
+            ("src/x.rs:a:3", "src/x.rs:a", Some(3), None),
+            // Non-ASCII digits are not decimal digits here.
+            ("src/x.rs:١٢", "src/x.rs:١٢", None, None),
+        ] {
+            let s = snap(40, 3, line);
+            let span = path_at(&s, 0, 0).unwrap_or_else(|| panic!("in {line:?}"));
+            assert_eq!(
+                (span.path.as_str(), span.line, span.col),
+                (path, ln, cl),
+                "for {line:?}"
+            );
+        }
+        // A suffix with no path in front of it is not a candidate.
+        assert!(path_at(&snap(40, 3, ":12"), 0, 0).is_none());
+        assert!(path_at(&snap(40, 3, "12:5"), 0, 0).is_none());
+    }
+
+    #[test]
+    fn trailing_number_reads_only_a_colon_and_digits() {
+        let c = |s: &str| s.chars().collect::<Vec<_>>();
+        assert_eq!(trailing_number(&c("a:12")), Some((1, 12)));
+        assert_eq!(trailing_number(&c(":7")), Some((0, 7)));
+        assert_eq!(trailing_number(&c("a:")), None, "no digits");
+        assert_eq!(trailing_number(&c("12")), None, "no colon");
+        assert_eq!(trailing_number(&c("a12")), None, "no colon");
+        assert_eq!(trailing_number(&c("")), None);
+        assert_eq!(trailing_number(&c("a:4294967295")), Some((1, u32::MAX)));
+        assert_eq!(trailing_number(&c("a:4294967296")), None, "overflow");
+    }
+
+    #[test]
+    fn a_soft_wrapped_path_resolves_whole_from_either_row() {
+        // 10 columns: `src/abcdef` / `/g.rs:3 ok`.
+        let s = snap(10, 4, "src/abcdef/g.rs:3 ok");
+        assert!(s.row_soft_wraps(0));
+        let span = path_at(&s, 2, 0).expect("from row 0");
+        assert_eq!(span.path, "src/abcdef/g.rs");
+        assert_eq!(span.line, Some(3));
+        assert_eq!((span.start, span.end), ((0, 0), (6, 1)));
+        assert_eq!(path_at(&s, 3, 1), Some(span));
+        assert!(path_at(&s, 8, 1).is_none(), "`ok` is not a path");
+    }
+
+    #[test]
+    fn a_hard_wrapped_row_does_not_join_a_path() {
+        let s = snap(20, 4, "src/a\r\nb.rs");
+        assert_eq!(path_str(&s, 0, 0).as_deref(), Some("src/a"));
+        assert_eq!(path_str(&s, 0, 1).as_deref(), Some("b.rs"));
+    }
+
+    #[test]
+    fn wide_char_paths_resolve_and_spacers_return_none() {
+        // `문서/메모.txt`: 문(0,1) 서(2,3) /(4) 메(5,6) 모(7,8) .txt(9..=12).
+        let s = snap(40, 3, "문서/메모.txt");
+        let span = path_at(&s, 0, 0).expect("resolves on a wide leader");
+        assert_eq!(span.path, "문서/메모.txt");
+        assert_eq!((span.start, span.end), ((0, 0), (12, 0)));
+        assert!(!span.path.contains(crate::Cell::CONTINUATION));
+        assert_eq!(path_at(&s, 5, 0).as_ref(), Some(&span));
+        assert!(path_at(&s, 1, 0).is_none(), "a spacer cell");
+        assert!(path_at(&s, 6, 0).is_none(), "a spacer cell");
+    }
+
+    #[test]
+    fn off_grid_coordinates_return_none() {
+        let s = snap(20, 3, "src/x.rs");
+        assert!(path_at(&s, 20, 0).is_none());
+        assert!(path_at(&s, 0, 3).is_none());
+        assert!(path_at(&s, u16::MAX, u16::MAX).is_none());
+    }
+
+    #[test]
+    fn a_url_is_also_a_path_token_but_link_at_is_unchanged() {
+        // `path_at` knows nothing of URLs; D2 makes the caller try `link_at` first.
+        let s = snap(40, 3, "https://a.com/x");
+        assert_eq!(url_at(&s, 3, 0).as_deref(), Some("https://a.com/x"));
+        assert_eq!(path_str(&s, 3, 0).as_deref(), Some("https://a.com/x"));
+    }
+
+    #[test]
+    fn path_at_is_pure() {
+        let s = snap(40, 3, "see src/x.rs:1:2 now");
+        assert_eq!(path_at(&s, 6, 0), path_at(&s, 6, 0));
     }
 }

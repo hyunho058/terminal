@@ -468,6 +468,10 @@ pub enum ReleaseTarget {
     Resize,
     /// End a text selection (selection-input's pre-existing behavior).
     Selection,
+    /// Hand the release to the visible window-covering overlay (file-viewer D8,
+    /// `OverlayHost::release_covering`) — before and instead of the selection/URL arm,
+    /// so a release over the viewer never opens a link under it.
+    Overlay,
     /// Nothing armed — the release is not ours.
     Neither,
 }
@@ -483,11 +487,22 @@ pub enum ReleaseTarget {
 /// Resize wins when both are somehow armed. D17's invariant says that cannot happen, but
 /// nothing clears `dragging` on `Focused(false)`, so a lost `Released` can leave it stale —
 /// and the resize is the gesture holding an uncommitted config write.
-pub fn release_target(resize_armed: bool, selection_armed: bool) -> ReleaseTarget {
+///
+/// `covering_visible` (file-viewer D8, R9.4) routes an otherwise unclaimed release to the
+/// visible window-covering overlay. It ranks **below** both armed gestures: a grid drag
+/// armed before the overlay opened (Cmd+Shift+F pressed mid-drag) must still end through
+/// the `Selection` arm, which is the only thing that clears `dragging`.
+pub fn release_target(
+    resize_armed: bool,
+    selection_armed: bool,
+    covering_visible: bool,
+) -> ReleaseTarget {
     if resize_armed {
         ReleaseTarget::Resize
     } else if selection_armed {
         ReleaseTarget::Selection
+    } else if covering_visible {
+        ReleaseTarget::Overlay
     } else {
         ReleaseTarget::Neither
     }
@@ -2859,9 +2874,9 @@ mod tests {
     #[test]
     fn a_release_routes_to_exactly_one_gesture() {
         // R7.3 — the precedence the two `Released` arms guard on.
-        assert_eq!(release_target(false, false), ReleaseTarget::Neither);
-        assert_eq!(release_target(true, false), ReleaseTarget::Resize);
-        assert_eq!(release_target(false, true), ReleaseTarget::Selection);
+        assert_eq!(release_target(false, false, false), ReleaseTarget::Neither);
+        assert_eq!(release_target(true, false, false), ReleaseTarget::Resize);
+        assert_eq!(release_target(false, true, false), ReleaseTarget::Selection);
     }
 
     #[test]
@@ -2869,14 +2884,36 @@ mod tests {
         // R7.2/R7.3 — the L2 reviewer's b4 case. Nothing clears `dragging` on
         // Focused(false), so it can be stale; the resize is the gesture holding an
         // uncommitted config write, so it must be the one that gets its cleanup.
-        assert_eq!(release_target(true, true), ReleaseTarget::Resize);
+        assert_eq!(release_target(true, true, false), ReleaseTarget::Resize);
     }
 
     #[test]
     fn a_plain_selection_release_is_untouched_by_the_new_arm() {
         // R7.7 — the regression guard: adding the resize arm must not shadow selection.
-        assert_eq!(release_target(false, true), ReleaseTarget::Selection);
-        assert_ne!(release_target(false, true), ReleaseTarget::Resize);
+        assert_eq!(release_target(false, true, false), ReleaseTarget::Selection);
+        assert_ne!(release_target(false, true, false), ReleaseTarget::Resize);
+    }
+
+    #[test]
+    fn r9_4_a_release_routes_to_a_visible_covering_overlay_only_when_nothing_is_armed() {
+        // file-viewer R9.4: the four calls the spec names, in its order.
+        assert_eq!(release_target(false, false, true), ReleaseTarget::Overlay);
+        assert_eq!(release_target(false, true, true), ReleaseTarget::Selection);
+        assert_eq!(release_target(true, false, true), ReleaseTarget::Resize);
+        assert_eq!(release_target(false, false, false), ReleaseTarget::Neither);
+        // Both armed under an open overlay: the resize still wins, as without one.
+        assert_eq!(release_target(true, true, true), ReleaseTarget::Resize);
+    }
+
+    #[test]
+    fn a_grid_drag_armed_before_the_overlay_opened_still_releases_as_selection() {
+        // file-viewer T3 step 4 / D8: Cmd+Shift+F pressed mid-drag opens a covering
+        // overlay while `dragging` is true. Routing that release to the overlay would
+        // skip the only arm that clears `dragging`, leaving it stuck true.
+        let before_open = release_target(false, true, false);
+        let after_open = release_target(false, true, true);
+        assert_eq!(before_open, ReleaseTarget::Selection);
+        assert_eq!(after_open, ReleaseTarget::Selection);
     }
 
     #[test]

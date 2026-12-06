@@ -314,6 +314,17 @@ pub trait Overlay {
     fn on_press(&mut self, _point: [f32; 2], _ctx: &mut AppCtx) -> Handled {
         Handled::Passthrough
     }
+    /// The left button came up at `point` (window px) — the end of a press this overlay
+    /// took (file-viewer D8), so a drag-selection inside the overlay has an end.
+    ///
+    /// Delivered only through [`OverlayHost::release_covering`]: to a visible overlay that
+    /// [`covers_window`](Self::covers_window), and only when no grid selection drag is
+    /// armed. The app calls it **before and instead of** the grid's selection/URL release
+    /// arm, so a release over a covering overlay never opens a link under it.
+    ///
+    /// Default: nothing to end. An overlay that keeps it (the overview) changes nothing on
+    /// a release, which is what it did before this method existed.
+    fn on_release(&mut self, _point: [f32; 2]) {}
     /// The pointer moved to `point` (window px), or left the window with `None`
     /// (session-flow-graph D3/D6) — the hover feed of an overlay that owns the pointer.
     ///
@@ -592,6 +603,20 @@ impl OverlayHost {
         }
     }
 
+    /// Hand a left release to the visible window-covering overlays **only** (file-viewer
+    /// D8) — the release twin of [`press_covering`](Self::press_covering). A band overlay
+    /// and a hidden covering overlay are never told: neither took the press it would end.
+    ///
+    /// Every visible covering overlay hears it, like [`hover_covering`](Self::hover_covering):
+    /// a release claims nothing, it only ends what a press began.
+    pub fn release_covering(&mut self, point: [f32; 2]) {
+        for o in &mut self.overlays {
+            if o.covers_window() && o.visible() {
+                o.on_release(point);
+            }
+        }
+    }
+
     /// Offer the key to every overlay (priority order), visible or not; first
     /// `Consumed` wins (R4.1). All-passthrough → default input proceeds (R4.2).
     /// A hidden overlay is no longer skipped, so it can consume the chord that
@@ -751,9 +776,28 @@ impl Registrations {
     }
 }
 
+/// The window as a grid of the terminal's cells (file-viewer D5): what a full-window
+/// overlay that draws in the terminal's font lays itself out against.
+///
+/// `cols = floor(viewport_w / cell_w)` and `rows = floor(viewport_h / cell_h)`, in physical
+/// px, with the origin at the window's top-left — the **whole** window, not the grid's
+/// share of it, because the overlay covers the sidebar and an open ai-monitor too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowCells {
+    pub cols: u16,
+    pub rows: u16,
+    /// One cell's `[width, height]` in physical px — how the overlay turns a press or move
+    /// point into `(col, row)`.
+    pub cell: [f32; 2],
+}
+
 /// Something the app asks an overlay to do (sticky-tab-title D13/R3.4). The counterpart
 /// of [`AppRequest`]: that type flows overlay → app, this one app → overlay.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `PartialEq` only, not `Eq`: [`WindowCells`] carries the cell size as `f32`, which has no
+/// total equality (file-viewer T1). Every comparison of a command is an `assert_eq!` or an
+/// `==`, which `PartialEq` serves.
+#[derive(Clone, Debug, PartialEq)]
 pub enum OverlayCommand {
     /// Open the rename field targeting `tab`, prefilled with `current` (its user title,
     /// or `None` for a tab that has never been named).
@@ -787,6 +831,22 @@ pub enum OverlayCommand {
         cwd: Option<PathBuf>,
         shell_pid: Option<u32>,
     },
+    /// Open `path` in the file viewer, scrolled to `line` (1-based) when one was given
+    /// (file-viewer D3, D9) — a ⌘-click on a lit path. First-wins: the viewer, at priority
+    /// 400, always consumes it.
+    ///
+    /// `cells` travels with it because the viewer lays the file out against the window
+    /// before anything else has told it the window's size (D5).
+    OpenFile {
+        path: PathBuf,
+        line: Option<u32>,
+        col: Option<u32>,
+        cells: WindowCells,
+    },
+    /// The viewport or the cell size changed (file-viewer D5): a window resize, a
+    /// scale-factor change, a font zoom or a config reload. First-wins, and the viewer
+    /// always consumes it, visible or not, so a later open starts from the current size.
+    WindowCells(WindowCells),
 }
 
 #[cfg(test)]
@@ -1766,5 +1826,57 @@ mod tests {
             verdict: Handled::Consumed, // consumes KEYS, but has no on_command
         }));
         assert_eq!(host.command(&OverlayCommand::Cancel), Handled::Passthrough);
+    }
+
+    /// Records every release it is handed (file-viewer D8).
+    struct Releases {
+        vis: bool,
+        covers: bool,
+        seen: std::rc::Rc<std::cell::RefCell<Vec<[f32; 2]>>>,
+    }
+    impl Overlay for Releases {
+        fn priority(&self) -> i32 {
+            0
+        }
+        fn visible(&self) -> bool {
+            self.vis
+        }
+        fn covers_window(&self) -> bool {
+            self.covers
+        }
+        fn on_key(&mut self, _: &KeyInput, _: &mut AppCtx) -> Handled {
+            Handled::Passthrough
+        }
+        fn on_release(&mut self, point: [f32; 2]) {
+            self.seen.borrow_mut().push(point);
+        }
+    }
+
+    #[test]
+    fn release_covering_reaches_only_a_visible_window_covering_overlay() {
+        // file-viewer D8: the release ends a press only a visible covering overlay took. A
+        // hidden covering overlay took no press, and a band overlay is covered, so neither
+        // may hear it — the same gate `press_covering` and `hover_covering` keep.
+        let log = || std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (open, closed, band) = (log(), log(), log());
+        let mut host = OverlayHost::default();
+        for (vis, covers, seen) in [
+            (true, true, &open),
+            (false, true, &closed),
+            (true, false, &band),
+        ] {
+            host.register(Box::new(Releases {
+                vis,
+                covers,
+                seen: seen.clone(),
+            }));
+        }
+        host.release_covering([3.0, 4.0]);
+        assert_eq!(*open.borrow(), vec![[3.0, 4.0]]);
+        assert!(
+            closed.borrow().is_empty(),
+            "a hidden covering overlay heard it"
+        );
+        assert!(band.borrow().is_empty(), "a band overlay heard it");
     }
 }

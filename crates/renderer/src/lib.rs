@@ -13,6 +13,8 @@
 pub mod atlas;
 pub mod box_draw;
 pub mod cursor_layer;
+pub mod file_view_layer;
+pub mod file_view_model;
 pub mod font_set;
 pub mod glyph;
 pub mod image_layer;
