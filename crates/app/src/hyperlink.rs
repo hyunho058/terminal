@@ -1333,4 +1333,42 @@ mod tests {
             Some(manifest.join("Cargo.toml"))
         );
     }
+
+    /// D2 with the real `exists` probe: the parent walk stops at the git root in both of
+    /// its forms, a `.git` directory (a clone) and a `.git` file (a worktree), so a file
+    /// beside the repository never lights. A tree with no `.git` shows that same file is
+    /// otherwise in reach, so the `None`s are the stop and not a miss.
+    #[test]
+    fn resolve_on_disk_stops_the_parent_walk_at_either_form_of_git_root() {
+        struct Dir(PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let outer =
+            Dir(std::env::temp_dir().join(format!("crewterm-git-root-{}", std::process::id())));
+        let root = &outer.0;
+        for sub in ["clone/.git", "clone/sub", "wt/sub", "plain/sub"] {
+            std::fs::create_dir_all(root.join(sub)).expect("create the test tree");
+        }
+        std::fs::write(root.join("wt/.git"), "gitdir: /elsewhere\n").expect("write .git file");
+        std::fs::write(root.join("stray.rs"), "fn stray() {}\n").expect("write the stray file");
+
+        assert_eq!(
+            resolve_on_disk("stray.rs", Some(&root.join("plain/sub")), None),
+            Some(root.join("stray.rs")),
+            "without a git root the walk reaches the file"
+        );
+        assert_eq!(
+            resolve_on_disk("stray.rs", Some(&root.join("clone/sub")), None),
+            None,
+            "a .git directory stops the walk"
+        );
+        assert_eq!(
+            resolve_on_disk("stray.rs", Some(&root.join("wt/sub")), None),
+            None,
+            "a .git file stops the walk"
+        );
+    }
 }
