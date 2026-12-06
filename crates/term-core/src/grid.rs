@@ -317,6 +317,10 @@ pub struct Grid {
     /// the session. An empty title is a valid value (it clears the manual label back to
     /// the auto/cwd label). Absent from `GridSnapshot` — the renderer never reads it.
     osc_title: Option<String>,
+    /// Most-recent graphic character written by [`print`](Grid::print), replayed by
+    /// REP (`CSI Pn b`). Cleared on [`clear`](Grid::clear) and RIS (`ESC c`). Absent
+    /// from `GridSnapshot` — rendering never reads it.
+    last_printed: Option<char>,
 }
 
 /// Which mouse events the application has asked to receive (`?9`, `?1000`,
@@ -416,6 +420,7 @@ impl Grid {
             command_end: None,
             command_running: false,
             osc_title: None,
+            last_printed: None,
         }
     }
 
@@ -576,6 +581,7 @@ impl Grid {
             attrs: self.pen_attrs,
         };
         self.cells[idx] = cell;
+        self.last_printed = Some(ch);
         // Trailing spacer for a double-width char (guarded against a <2-col grid).
         if w == 2 && self.cursor.col + 1 < self.cols {
             let idx2 = self.index(self.cursor.col + 1, self.cursor.row);
@@ -641,11 +647,55 @@ impl Grid {
         self.pending_wrap = false;
     }
 
-    /// Advance to the next multiple-of-8 tab stop.
+    /// Advance to the next multiple-of-8 tab stop (C0 HT, `\t`).
     pub fn tab(&mut self) {
-        let next = (self.cursor.col / 8 + 1) * 8;
-        self.cursor.col = next.min(self.cols - 1);
-        self.pending_wrap = false;
+        self.tab_forward(1);
+    }
+
+    /// CHT (`CSI Pn I`) — advance `n` (with `0` treated as `1`) multiple-of-8 tab
+    /// stops on the current row, clamped at the right margin, clearing `pending_wrap`.
+    pub fn tab_forward(&mut self, n: u16) {
+        let next = (self.cursor.col / 8)
+            .saturating_add(n.max(1))
+            .saturating_mul(8);
+        self.move_to(next, self.cursor.row);
+    }
+
+    /// CBT (`CSI Pn Z`) — move backward `n` (with `0` treated as `1`) multiple-of-8
+    /// tab stops on the current row, clamped at column 0, clearing `pending_wrap`.
+    pub fn tab_backward(&mut self, n: u16) {
+        let target = self
+            .cursor
+            .col
+            .checked_sub(1)
+            .map_or(0, |prev| (prev / 8).saturating_sub(n.max(1) - 1) * 8);
+        self.move_to(target, self.cursor.row);
+    }
+
+    /// REP (`CSI Pn b`) — repeat the preceding graphic character `n` times (with
+    /// `0` treated as `1`). No-op if no graphic character has been printed since
+    /// creation or the last `clear`/RIS. Routes through [`print`](Grid::print), so
+    /// active SGR pen, autowrap, deferred wrap, and double-width handling all apply.
+    pub fn repeat_char(&mut self, n: u16) {
+        let Some(ch) = self.last_printed else {
+            return;
+        };
+        for _ in 0..n.max(1) {
+            self.print(ch);
+        }
+    }
+
+    /// Forget the last printed character (RIS `ESC c` path).
+    pub fn clear_last_printed(&mut self) {
+        self.last_printed = None;
+    }
+
+    /// NEL (`ESC E`) — move to column 0 of the next line, scrolling the active
+    /// scroll region with BCE if already on `scroll_bottom`, and clearing
+    /// `pending_wrap`.
+    pub fn next_line(&mut self) {
+        self.carriage_return();
+        self.line_feed();
     }
 
     /// Move the cursor to an absolute (1-based in VT terms) position, clamped.
@@ -1470,6 +1520,7 @@ impl Grid {
             *cell = Cell::blank(self.default_fg, self.default_bg);
         }
         self.images.clear();
+        self.last_printed = None;
         // Home through `move_to` so the deferred wrap is cleared too — `CSI 2J`
         // homes the cursor, and an armed `pending_wrap` surviving that made the
         // next character land one row low.
@@ -1890,5 +1941,56 @@ mod tests {
             "한글",
             "no spacer/NUL in copied text"
         );
+    }
+
+    #[test]
+    fn tab_forward_and_backward_normalize_zero_and_handle_narrow_grid() {
+        let mut g = grid(40, 5);
+        g.move_to(13, 2);
+        g.tab_backward(0);
+        assert_eq!(g.cursor(), Cursor { col: 8, row: 2 });
+        g.tab_forward(0);
+        assert_eq!(g.cursor(), Cursor { col: 16, row: 2 });
+        g.tab_forward(u16::MAX);
+        assert_eq!(g.cursor(), Cursor { col: 39, row: 2 });
+        g.move_to(0, 2);
+        g.tab_backward(1);
+        assert_eq!(g.cursor(), Cursor { col: 0, row: 2 });
+
+        let mut tiny = grid(1, 2);
+        tiny.tab_forward(1);
+        assert_eq!(tiny.cursor(), Cursor { col: 0, row: 0 });
+        tiny.tab_backward(1);
+        assert_eq!(tiny.cursor(), Cursor { col: 0, row: 0 });
+    }
+
+    #[test]
+    fn repeat_char_normalizes_zero_and_clears_on_clear_last_printed() {
+        let mut g = grid(20, 3);
+        g.repeat_char(3);
+        assert_eq!(g.cursor(), Cursor { col: 0, row: 0 });
+        assert_eq!(row_text(&g, 0), "");
+
+        g.print('q');
+        g.repeat_char(0);
+        assert_eq!(row_text(&g, 0), "qq");
+        assert_eq!(g.cursor(), Cursor { col: 2, row: 0 });
+
+        g.clear_last_printed();
+        g.repeat_char(4);
+        assert_eq!(row_text(&g, 0), "qq");
+        assert_eq!(g.cursor(), Cursor { col: 2, row: 0 });
+    }
+
+    #[test]
+    fn next_line_resets_col_and_clears_pending_wrap() {
+        let mut g = grid(4, 3);
+        for ch in "abcd".chars() {
+            g.print(ch);
+        }
+        assert!(g.pending_wrap());
+        g.next_line();
+        assert!(!g.pending_wrap());
+        assert_eq!(g.cursor(), Cursor { col: 0, row: 1 });
     }
 }

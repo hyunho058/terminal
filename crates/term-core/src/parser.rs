@@ -3,18 +3,20 @@
 //! grid semantics — this is where "manual cell control" lives.
 //!
 //! Coverage is no longer the original scaffold baseline. Implemented here:
-//! printable text and the core C0 controls; cursor positioning (CUP/HVP, CUU/CUD/
-//! CUF/CUB, CHA, VPA); erase (ED `J`, EL `K` with its parameter, ECH `X`); the
-//! full SGR set (16-color, 256-color, truecolor, bold/dim/italic/underline/
-//! reverse); the DECSTBM scroll region (`r`) with region-aware scrolling (SU `S`,
-//! SD `T`, IL `L`, DL `M`, plus `ESC D`/`ESC M`); in-line edits (ICH `@`,
-//! DCH `P`); and the modes DECCKM `?1`, DECAWM `?7`, alt-screen `?1049`,
-//! bracketed paste `?2004`, and synchronized update `?2026` (which times only the
-//! selection change check — rendering does not honour it).
+//! printable text and the core C0 controls (including VT `0x0B` and FF `0x0C`);
+//! cursor positioning (CUP/HVP, CUU/CUD/CUF/CUB, CNL `E`/CPL `F`, CHA `G`/HPA `` ` ``,
+//! HPR `a`, VPR `e`, VPA `d`, CHT `I`, CBT `Z`); repeat graphic character (REP `b`);
+//! erase (ED `J`, EL `K` with its parameter, ECH `X`); the full SGR set (16-color,
+//! 256-color, truecolor, bold/dim/italic/underline/reverse); the DECSTBM scroll
+//! region (`r`) with region-aware scrolling (SU `S`, SD `T`, IL `L`, DL `M`, plus
+//! `ESC D` IND, `ESC E` NEL, `ESC M` RI); DECSC/DECRC (`ESC 7`/`ESC 8`, `CSI s`/`u`);
+//! in-line edits (ICH `@`, DCH `P`); and the modes DECCKM `?1`, DECAWM `?7`,
+//! alt-screen `?1049`, bracketed paste `?2004`, and synchronized update `?2026`
+//! (which times only the selection change check — rendering does not honour it).
 //!
 //! Still unimplemented on purpose (see `specs/vt-tui-completeness` Known Gaps):
-//! DECTCEM `?25` cursor visibility, DECSC/DECRC (`ESC 7`/`ESC 8`, `CSI s`/`u`),
-//! and DECOM origin mode. Anything else still falls through `_ => {}` silently.
+//! DECTCEM `?25` cursor visibility, custom tab stops (`HTS`/`TBC`), and DECOM
+//! origin mode. Anything else still falls through `_ => {}` silently.
 
 use vte::{Params, Parser, Perform};
 
@@ -268,7 +270,7 @@ impl Perform for Performer<'_> {
 
     fn execute(&mut self, byte: u8) {
         match byte {
-            b'\n' => self.grid.line_feed(),
+            b'\n' | 0x0B | 0x0C => self.grid.line_feed(),
             b'\r' => self.grid.carriage_return(),
             0x08 => self.grid.backspace(),
             b'\t' => self.grid.tab(),
@@ -306,6 +308,12 @@ impl Perform for Performer<'_> {
         // Background Color Erase (spec D6, as amended); see `Grid::feed_scroll`.
         if byte == b'D' {
             self.grid.line_feed();
+            return;
+        }
+        // NEL (`ESC E`) — next line: column 0 on the next row, scrolling the active
+        // region with BCE when on `scroll_bottom`.
+        if byte == b'E' {
+            self.grid.next_line();
             return;
         }
         // RI (`ESC M`) — reverse index. Scrolls the region DOWN at the region top,
@@ -346,6 +354,7 @@ impl Perform for Performer<'_> {
             // (selection-scroll-anchor D5), so the selection check stops deferring.
             // No check here (D7): the next settle runs one.
             self.grid.reset_synchronized_update();
+            self.grid.clear_last_printed();
         }
     }
 
@@ -504,12 +513,14 @@ impl Perform for Performer<'_> {
                 let cur = self.grid.cursor();
                 self.grid.move_to(cur.col, cur.row.saturating_sub(n));
             }
-            'B' => {
+            // CUD / VPR — cursor down / vertical position relative.
+            'B' | 'e' => {
                 let n = first.unwrap_or(1).max(1);
                 let cur = self.grid.cursor();
                 self.grid.move_to(cur.col, cur.row.saturating_add(n));
             }
-            'C' => {
+            // CUF / HPR — cursor forward / horizontal position relative.
+            'C' | 'a' => {
                 let n = first.unwrap_or(1).max(1);
                 let cur = self.grid.cursor();
                 self.grid.move_to(cur.col.saturating_add(n), cur.row);
@@ -519,12 +530,28 @@ impl Perform for Performer<'_> {
                 let cur = self.grid.cursor();
                 self.grid.move_to(cur.col.saturating_sub(n), cur.row);
             }
-            // CHA / VPA — absolute column / row (1-based → 0-based).
-            'G' => {
+            // CNL / CPL — cursor next / preceding line (col 0, clamp without scroll).
+            'E' => {
+                let n = first.unwrap_or(1).max(1);
+                let cur = self.grid.cursor();
+                self.grid.move_to(0, cur.row.saturating_add(n));
+            }
+            'F' => {
+                let n = first.unwrap_or(1).max(1);
+                let cur = self.grid.cursor();
+                self.grid.move_to(0, cur.row.saturating_sub(n));
+            }
+            // CHA / HPA / VPA — absolute column / row (1-based → 0-based).
+            'G' | '`' => {
                 let col = first.unwrap_or(1).max(1).saturating_sub(1);
                 let cur = self.grid.cursor();
                 self.grid.move_to(col, cur.row);
             }
+            // CHT / CBT — cursor horizontal / backward tabulation (fixed 8-col stops).
+            'I' => self.grid.tab_forward(first.unwrap_or(1)),
+            'Z' => self.grid.tab_backward(first.unwrap_or(1)),
+            // REP — repeat preceding graphic character.
+            'b' => self.grid.repeat_char(first.unwrap_or(1)),
             'd' => {
                 let row = first.unwrap_or(1).max(1).saturating_sub(1);
                 let cur = self.grid.cursor();
