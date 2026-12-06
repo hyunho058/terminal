@@ -49,8 +49,10 @@ pub(crate) mod clipboard;
 pub(crate) mod copy;
 pub(crate) mod dashboard;
 pub(crate) mod drag;
+pub(crate) mod file_doc;
 pub(crate) mod flow;
 pub(crate) mod flow_telemetry;
+pub(crate) mod highlight;
 pub(crate) mod hyperlink;
 pub(crate) mod ime_chord;
 pub(crate) mod input;
@@ -74,12 +76,16 @@ pub(crate) mod tabmeta;
 pub(crate) mod tabs;
 pub(crate) mod tabsession;
 pub(crate) mod terminal_app;
+pub(crate) mod viewer;
 pub(crate) mod waiting;
 
 // The crate's entire public surface. Each line names its one consumer, because
 // that consumer is the only thing keeping the item out of the dead-code lint.
 /// `crates/app/tests/vertical_slice.rs` drags a selection over a real shell's output.
 pub use drag::{is_click as release_is_click, release as release_drag, SelectionDrag};
+/// `crates/app/tests/file_doc.rs` drives the viewer's read, layout and search
+/// (file-viewer R5, R6, R8). Exported in T1 so T3, T4 and T5 never edit this file.
+pub use file_doc::{find_matches, layout, read_document, Document, LoadError, RowMap};
 /// `crates/app/tests/tt1_graph_keys.rs`, `crates/app/tests/tt3_graph_monitor.rs` and the
 /// `tt*_overview_overlay.rs` acceptance tests drive the Cmd+Shift+F overlay
 /// (session-flow-graph R1, R3; session-overview-ui R2.5, R4.5, R5, R7, R8.5, R10).
@@ -87,6 +93,11 @@ pub use flow::FlowOverlay;
 /// `crates/app/tests/tt7_flow_telemetry.rs` drives the session graph's subagent thread
 /// (session-flow-viewer R7).
 pub use flow_telemetry::{spawn as spawn_flow_telemetry, DigestSlot, FlowTelemetry, SessionDigest};
+/// `crates/app/tests/file_highlight.rs` checks the viewer's highlighting (file-viewer R10).
+pub use highlight::{highlight_lines, language_of, view_theme};
+/// `crates/app/tests/file_click.rs` resolves and routes a ⌘-clicked path (file-viewer R2,
+/// R4).
+pub use hyperlink::{click_target, resolve_path, ClickTarget};
 /// `crates/app/tests/vertical_slice.rs` types through the real encoder.
 pub use input::encode_key;
 /// `crates/app/tests/tt3_settings_chord_dispatch.rs` tests the Cmd+, chord predicate (top-settings-menu R3).
@@ -117,6 +128,12 @@ pub use overlay::AiMonitorOverlay;
 pub use overlay::{no_deadline, ArmDeadline};
 /// session-overview-ui D9 — reachable from `tests/` for TT6.
 pub use prompt::blocking_subject;
+/// `crates/app/tests/file_click.rs` builds lit targets for `click_target` (file-viewer R4.1).
+/// They live in the renderer, which cannot depend on the app, and are re-exported so the
+/// tests name every file-viewer type through `app::`.
+pub use renderer::link_layer::{LitSpan, LitTarget};
+/// `crates/app/tests/file_viewer.rs` sizes the viewer to the window (file-viewer D5).
+pub use seam::WindowCells;
 /// `crates/app/tests/tt3_graph_monitor.rs` / `crates/app/tests/tt9_graph_click.rs` build the
 /// dispatch context and read the requests it queued (session-flow-graph R3.1, R9).
 pub use seam::{AppCtx, AppRequest, Handled, KeyInput, OverlayCommand, OverlayHost};
@@ -158,6 +175,8 @@ pub use tabmeta::{repo_of, RepoId};
 pub use tabs::{tab_position, Tabs};
 /// `main.rs` builds and runs the app.
 pub use terminal_app::{App, UserEvent};
+/// `crates/app/tests/file_viewer.rs` drives the file viewer (file-viewer R5, R7, R8, R9).
+pub use viewer::FileViewerOverlay;
 
 use winit::event_loop::EventLoopProxy;
 
@@ -250,7 +269,20 @@ pub fn feature_overlays(
             let _ = p.send_event(UserEvent::OverlayPending);
         }
     });
+    // file-viewer D6: each open's worker wakes the loop after every result, the overview's way.
+    let viewer_proxy = proxy.clone();
+    let viewer_wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
+        if let Some(p) = viewer_proxy.as_ref() {
+            let _ = p.send_event(UserEvent::OverlayPending);
+        }
+    });
     vec![
+        // file-viewer: the ⌘-click file viewer. First, at 400 (D1): open, it covers the
+        // whole window — the overview included — and owns every key, press, wheel and hover.
+        Box::new(viewer::FileViewerOverlay::new(
+            viewer_wake,
+            renderer::file_view_model::FileViewHandle::new(),
+        )),
         // session-overview-ui: the Cmd+Shift+F full-window Agent Monitor (overview and
         // detail). First, at 300: open, it covers the rename field and the ai-monitor and owns
         // every key (carried D5). Its digest thread wakes the loop the capture way, and it reaches the metadata worker through

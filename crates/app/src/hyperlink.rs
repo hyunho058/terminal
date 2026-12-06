@@ -35,9 +35,17 @@
 //! window, no GPU, no event loop — so the gates and the scan-count bounds are unit
 //! testable directly.
 
+use std::path::{Path, PathBuf};
+
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSString, NSURL};
-use term_core::{link_at, GridSnapshot, LinkSpan};
+use renderer::link_layer::{LitSpan, LitTarget};
+use term_core::{link_at, path_at, GridSnapshot};
+
+/// The resolver [`HoverInput`] carries (file-viewer D2): `(token, cwd, home)` → an
+/// existing regular file. The app passes a closure over [`resolve_path`] with the real
+/// probes; tests pass stubs that count their calls.
+pub type Resolve<'a> = &'a dyn Fn(&str, Option<&Path>, Option<&Path>) -> Option<PathBuf>;
 
 /// Everything the hover rules need to decide. Assembled by the app at each trigger.
 pub struct HoverInput<'a> {
@@ -54,6 +62,14 @@ pub struct HoverInput<'a> {
     /// The snapshot **on screen** — the app's `last_snapshot`, not a fresh clone.
     /// `None` before the first frame, when there is nothing to hit-test.
     pub snapshot: Option<&'a GridSnapshot>,
+    /// The active tab's working directory (file-viewer D2), against which a relative path
+    /// token resolves. `None` when it is unknown; a relative token then never lights.
+    pub cwd: Option<&'a Path>,
+    /// `$HOME`, which expands a `~/` token and bounds the parent walk.
+    pub home: Option<&'a Path>,
+    /// Turns a path token into an existing regular file. Called only after `link_at`
+    /// found no URL **and** the `(token, cwd)` cache could not answer (R3.3).
+    pub resolve: Resolve<'a>,
 }
 
 impl HoverInput<'_> {
@@ -106,7 +122,15 @@ pub enum Update {
     /// redraw. The redraw must be the **bare** `window.request_redraw()`: a hover
     /// change is not a content change, and setting `snapshot_dirty` would re-clone
     /// the grid on every ⌘ tap and defeat the idle-CPU cache (R3.6).
-    Set(Option<LinkSpan>),
+    Set(Option<LitSpan>),
+}
+
+/// The last path resolution (file-viewer D2): `(token, cwd) → result`, kept so a snapshot
+/// edge over an unchanged token costs no `stat` (R3.3).
+struct Resolved {
+    token: String,
+    cwd: Option<PathBuf>,
+    target: Option<PathBuf>,
 }
 
 /// The app-side hover state machine.
@@ -126,6 +150,10 @@ pub struct HoverState {
     /// "no scan at idle / with ⌘ up / on sub-cell motion" requirements are counting
     /// claims, and this is what makes them assertable rather than aspirational.
     scans: u64,
+    /// The last `(token, cwd)` resolution (file-viewer D2). Consulted only on a
+    /// **snapshot** edge: a pointer or modifier edge is the user acting, and resolves
+    /// again, so a file created since the last hover can light.
+    cache: Option<Resolved>,
 }
 
 impl HoverState {
@@ -135,7 +163,7 @@ impl HoverState {
         if input.cell == self.last_cell && self.armed {
             return Update::Unchanged;
         }
-        self.resolve(input)
+        self.resolve(input, false)
     }
 
     /// Recompute after a **modifier edge**. Always recomputes — the cell may be
@@ -143,7 +171,7 @@ impl HoverState {
     /// `ModifiersChanged` is first-hand evidence of what ⌘ is doing.
     pub fn on_modifier(&mut self, input: HoverInput<'_>) -> Update {
         self.armed = true;
-        self.resolve(input)
+        self.resolve(input, false)
     }
 
     /// Recompute after a **fresh snapshot** (trigger 4). Always recomputes — the
@@ -160,7 +188,9 @@ impl HoverState {
         if !self.armed {
             return Update::Unchanged;
         }
-        self.resolve(input)
+        // Streaming output under a held ⌘ fires this on every PTY burst; the cache keeps
+        // an unchanged token under the pointer from costing a `stat` each time (D2).
+        self.resolve(input, true)
     }
 
     /// The pointer **left the window**: clear the affordance, stay armed (D24.3).
@@ -200,7 +230,9 @@ impl HoverState {
         self.scans
     }
 
-    fn resolve(&mut self, input: HoverInput<'_>) -> Update {
+    /// `cached` lets a `(token, cwd)` match in the cache stand in for `input.resolve` —
+    /// true only for a snapshot edge (file-viewer D2).
+    fn resolve(&mut self, input: HoverInput<'_>, cached: bool) -> Update {
         // Only remember a cell the pointer is actually over. `cursor_cell()` keeps
         // reporting the last position after `CursorLeft`, so recording it blindly let
         // a snapshot or modifier edge arriving *while the pointer is outside* refill
@@ -221,13 +253,54 @@ impl HoverState {
             return self.clear();
         };
         self.scans += 1;
-        match link_at(snap, col, row) {
-            Some(span) => {
+        // A URL always wins over a path on the same cell (file-viewer constraint "URL
+        // ⌘-click is unchanged"): `path_at` would take `https://…` for a path too.
+        if let Some(span) = link_at(snap, col, row) {
+            self.lit = true;
+            return Update::Set(Some(span.into()));
+        }
+        let Some(token) = path_at(snap, col, row) else {
+            return self.clear();
+        };
+        match self.resolve_token(&token.path, &input, cached) {
+            Some(path) => {
                 self.lit = true;
-                Update::Set(Some(span))
+                Update::Set(Some(LitSpan {
+                    start: token.start,
+                    end: token.end,
+                    target: LitTarget::File {
+                        path,
+                        line: token.line,
+                        col: token.col,
+                    },
+                }))
             }
             None => self.clear(),
         }
+    }
+
+    /// The cache check comes **before** `input.resolve`, which is what R3.3's call count
+    /// measures. Every resolution, cached or not, refreshes the cache.
+    fn resolve_token(
+        &mut self,
+        token: &str,
+        input: &HoverInput<'_>,
+        cached: bool,
+    ) -> Option<PathBuf> {
+        if cached {
+            if let Some(c) = &self.cache {
+                if c.token == token && c.cwd.as_deref() == input.cwd {
+                    return c.target.clone();
+                }
+            }
+        }
+        let target = (input.resolve)(token, input.cwd, input.home);
+        self.cache = Some(Resolved {
+            token: token.to_owned(),
+            cwd: input.cwd.map(Path::to_path_buf),
+            target: target.clone(),
+        });
+        target
     }
 
     fn should_scan_armed(&self, input: &HoverInput<'_>) -> bool {
@@ -258,19 +331,21 @@ pub struct ClickInput {
     pub drag_moved: bool,
     /// The span the link handle is lit with **right now**. This is the whole of D19:
     /// nothing is re-resolved here, so what opens is byte-identical to what the user
-    /// can see underlined (D20).
-    pub lit: Option<LinkSpan>,
+    /// can see underlined (D20). A URL or, since file-viewer T3, a resolved path.
+    pub lit: Option<LitSpan>,
 }
 
-/// The URL this release should open, or `None`.
+/// What this release should open, or `None`.
 ///
 /// Pure and total: every rejection path is a plain boolean, so the "a plain click
-/// behaves exactly as today" constraint is one assertion rather than an argument.
-pub fn url_to_open(input: ClickInput) -> Option<String> {
+/// behaves exactly as today" constraint is one assertion rather than an argument. The
+/// gate is the same for a URL and a path (file-viewer D3); the release arm then sends the
+/// target where [`click_target`] says.
+pub fn url_to_open(input: ClickInput) -> Option<LitTarget> {
     if !input.cmd_at_press || !input.cmd_at_release || input.drag_moved {
         return None;
     }
-    input.lit.map(|span| span.url)
+    input.lit.map(|span| span.target)
 }
 
 /// The side effect: hand a URL to macOS (D14).
@@ -324,17 +399,118 @@ fn open_with_workspace(url: &str) {
     }
 }
 
+/// How many **parents** of the cwd a relative token is tried against (file-viewer D2):
+/// the cwd plus 8 parents is 9 directories, and at one `is_file` and one `exists` probe
+/// each, the 18-`stat` ceiling.
+pub const MAX_PARENT_LEVELS: usize = 8;
+
+/// Resolve a path token to an existing regular file (file-viewer D2), or `None`.
+///
+/// - `/abs` is tried as is.
+/// - `~/x` expands against `home`; with no `home`, `None`.
+/// - Anything else is joined onto `cwd`, then onto each parent of it, walking up to and
+///   including the first directory where `dir/.git` **exists** (a directory in a clone, a
+///   *file* in a worktree or submodule), or `home`, or [`MAX_PARENT_LEVELS`] parents,
+///   whichever comes first. The first candidate `is_file` accepts wins — which is what
+///   lights `cargo`'s workspace-root-relative paths when the shell sits in a subfolder.
+///
+/// `is_file` and `exists` are the only filesystem access, injected so a test can count
+/// them. Each directory costs one `is_file` and, when that misses, one `exists`, so a call
+/// costs at most `2 × (MAX_PARENT_LEVELS + 1)` = 18 probes. A directory, a missing path or
+/// any other non-regular file is whatever `is_file` says it is: the app passes
+/// `metadata().is_file()`, so none of them resolve.
+pub fn resolve_path(
+    token: &str,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+    is_file: impl Fn(&Path) -> bool,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if token.is_empty() {
+        return None;
+    }
+    let found = |p: PathBuf| is_file(&p).then_some(p);
+    if let Some(rest) = token.strip_prefix("~/") {
+        return found(home?.join(rest));
+    }
+    let as_path = Path::new(token);
+    if as_path.is_absolute() {
+        return found(as_path.to_path_buf());
+    }
+    let mut dir = cwd?;
+    for level in 0..=MAX_PARENT_LEVELS {
+        if let Some(hit) = found(dir.join(token)) {
+            return Some(hit);
+        }
+        // The stops, each *after* its own directory was tried ("up to and including").
+        // The last level skips the `.git` probe: there is nowhere further to go.
+        if level == MAX_PARENT_LEVELS || Some(dir) == home || exists(&dir.join(".git")) {
+            return None;
+        }
+        dir = dir.parent()?;
+    }
+    None
+}
+
+/// The probes the app hands [`resolve_path`]: a **regular** file, following symlinks, so
+/// a directory or a device never lights (D2).
+pub fn is_regular_file(p: &Path) -> bool {
+    std::fs::metadata(p).is_ok_and(|m| m.is_file())
+}
+
+/// `dir/.git` in either form — a directory in a clone, a file in a worktree.
+pub fn path_exists(p: &Path) -> bool {
+    p.exists()
+}
+
+/// [`resolve_path`] with the real probes: the resolver the app puts in [`HoverInput`].
+pub fn resolve_on_disk(token: &str, cwd: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    resolve_path(token, cwd, home, is_regular_file, path_exists)
+}
+
+/// Where a ⌘-click on a lit span goes (file-viewer D3): the release arm matches on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClickTarget {
+    /// Hand to [`Opener`], exactly as before.
+    Url(String),
+    /// Send `OverlayCommand::OpenFile` to the viewer.
+    File {
+        path: PathBuf,
+        line: Option<u32>,
+        col: Option<u32>,
+    },
+}
+
+/// Classify what is lit (file-viewer D3, R4.1). Nothing is re-resolved: the target was
+/// fixed at hover, and URL detection stays in `link_at`.
+pub fn click_target(lit: &LitTarget) -> ClickTarget {
+    match lit {
+        LitTarget::Url(u) => ClickTarget::Url(u.clone()),
+        LitTarget::File { path, line, col } => ClickTarget::File {
+            path: path.clone(),
+            line: *line,
+            col: *col,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
-    use term_core::{Color, Terminal};
+    use term_core::{Color, LinkSpan, Terminal};
 
     fn snap(text: &str) -> GridSnapshot {
         let mut t = Terminal::new(40, 3, Color(0xE0E0E0), Color(0x101010));
         t.advance(text.as_bytes());
         t.snapshot()
+    }
+
+    /// The resolver for the URL-only tests below: no path ever resolves, so a path-shaped
+    /// token beside a URL cannot light and change what they assert.
+    fn no_resolve(_: &str, _: Option<&Path>, _: Option<&Path>) -> Option<PathBuf> {
+        None
     }
 
     /// A pointer at `cell` inside the window, with ⌘ optionally held.
@@ -344,14 +520,29 @@ mod tests {
             pointer_inside: true,
             cell,
             snapshot: Some(s),
+            cwd: None,
+            home: None,
+            resolve: &no_resolve,
         }
     }
 
     fn lit_url(u: &Update) -> Option<&str> {
         match u {
-            Update::Set(Some(span)) => Some(span.url.as_str()),
+            Update::Set(Some(LitSpan {
+                target: LitTarget::Url(url),
+                ..
+            })) => Some(url.as_str()),
             _ => None,
         }
+    }
+
+    /// The URL an open decision names. A file target where a URL was lit would be a
+    /// regression, so it fails loudly rather than reading as `None`.
+    fn as_url(t: Option<LitTarget>) -> Option<String> {
+        t.map(|t| match t {
+            LitTarget::Url(u) => u,
+            other => panic!("expected a URL, got {other:?}"),
+        })
     }
 
     #[test]
@@ -468,6 +659,9 @@ mod tests {
             pointer_inside: false,
             cell: Some((8, 0)),
             snapshot: Some(&s),
+            cwd: None,
+            home: None,
+            resolve: &no_resolve,
         });
         assert_eq!(u, Update::Unchanged, "nothing lit, nothing to clear");
         assert_eq!(h.scan_count(), 0, "and no scan ran");
@@ -533,6 +727,9 @@ mod tests {
                 pointer_inside: false,
                 cell: Some((8, 0)),
                 snapshot: Some(&s),
+                cwd: None,
+                home: None,
+                resolve: &no_resolve,
             };
             let u = match label {
                 "snapshot" => h.on_snapshot(outside),
@@ -631,6 +828,9 @@ mod tests {
             pointer_inside: true,
             cell: Some((8, 0)),
             snapshot: None,
+            cwd: None,
+            home: None,
+            resolve: &no_resolve,
         });
         assert_eq!(u, Update::Unchanged);
         assert_eq!(h.scan_count(), 0);
@@ -708,7 +908,7 @@ mod tests {
     }
 
     /// A release with ⌘ held throughout, no drag, and `lit` under the pointer.
-    fn click(lit: Option<LinkSpan>) -> ClickInput {
+    fn click(lit: Option<LitSpan>) -> ClickInput {
         ClickInput {
             cmd_at_press: true,
             cmd_at_release: true,
@@ -721,7 +921,7 @@ mod tests {
     fn cmd_click_on_a_lit_link_opens_it() {
         // R0.1 / R4.1.
         let s = snap("see https://example.com/a now");
-        let url = url_to_open(click(Some(span_of(&s, 8, 0))));
+        let url = as_url(url_to_open(click(Some(span_of(&s, 8, 0).into()))));
         assert_eq!(url.as_deref(), Some("https://example.com/a"));
     }
 
@@ -732,7 +932,7 @@ mod tests {
         let trimmed = snap("(see https://example.com/a/12).");
         let span = span_of(&trimmed, 10, 0);
         assert_eq!(
-            url_to_open(click(Some(span.clone()))).as_deref(),
+            as_url(url_to_open(click(Some(span.clone().into())))).as_deref(),
             Some(span.url.as_str())
         );
 
@@ -742,7 +942,7 @@ mod tests {
         let span = span_of(&wrapped, 3, 0);
         assert_eq!(span.end.1, 1, "the span really does wrap");
         assert_eq!(
-            url_to_open(click(Some(span.clone()))).as_deref(),
+            as_url(url_to_open(click(Some(span.clone().into())))).as_deref(),
             Some(span.url.as_str())
         );
     }
@@ -752,7 +952,7 @@ mod tests {
         // R4.3: by then the highlight is gone (D7), so opening would contradict what
         // the user can see.
         let s = snap("see https://example.com/a now");
-        let lit = Some(span_of(&s, 8, 0));
+        let lit = Some(span_of(&s, 8, 0).into());
         assert_eq!(
             url_to_open(ClickInput {
                 cmd_at_release: false,
@@ -767,7 +967,7 @@ mod tests {
         // R4.4: the press-time sample is what stops a ⌘ tapped mid-click from
         // retroactively turning an ordinary click into an open.
         let s = snap("see https://example.com/a now");
-        let lit = Some(span_of(&s, 8, 0));
+        let lit = Some(span_of(&s, 8, 0).into());
         assert_eq!(
             url_to_open(ClickInput {
                 cmd_at_press: false,
@@ -781,7 +981,7 @@ mod tests {
     fn cmd_drag_selects_and_opens_nothing() {
         // R4.5: a drag is a selection even with ⌘ down (D9).
         let s = snap("see https://example.com/a now");
-        let lit = Some(span_of(&s, 8, 0));
+        let lit = Some(span_of(&s, 8, 0).into());
         assert_eq!(
             url_to_open(ClickInput {
                 drag_moved: true,
@@ -810,7 +1010,7 @@ mod tests {
                 cmd_at_press: false,
                 cmd_at_release: false,
                 drag_moved: false,
-                lit: Some(span_of(&s, 8, 0)),
+                lit: Some(span_of(&s, 8, 0).into()),
             }),
             None
         );
@@ -840,7 +1040,7 @@ mod tests {
             Update::Unchanged => panic!("the snapshot edge must relight"),
         };
         assert_eq!(
-            url_to_open(click(relit)).as_deref(),
+            as_url(url_to_open(click(relit))).as_deref(),
             Some("https://b.com/y")
         );
     }
@@ -871,7 +1071,7 @@ mod tests {
         );
         let s = t.snapshot();
         assert_eq!(
-            url_to_open(click(Some(span_of(&s, 3, 0)))).as_deref(),
+            as_url(url_to_open(click(Some(span_of(&s, 3, 0).into())))).as_deref(),
             Some("https://a.com/x")
         );
     }
@@ -889,5 +1089,248 @@ mod tests {
             );
         }
         assert_eq!(url_to_open(click(None)), None);
+    }
+
+    // --- file-viewer R3: the path fallback and its cache ---
+
+    /// A pointer at `cell` with ⌘ held, resolving through `resolve` against `cwd`.
+    fn pinput<'a>(
+        cmd: bool,
+        cell: (u16, u16),
+        s: &'a GridSnapshot,
+        cwd: Option<&'a Path>,
+        resolve: Resolve<'a>,
+    ) -> HoverInput<'a> {
+        HoverInput {
+            cmd_held: cmd,
+            pointer_inside: true,
+            cell: Some(cell),
+            snapshot: Some(s),
+            cwd,
+            home: None,
+            resolve,
+        }
+    }
+
+    fn lit_target(u: &Update) -> Option<&LitTarget> {
+        match u {
+            Update::Set(Some(span)) => Some(&span.target),
+            _ => None,
+        }
+    }
+
+    fn file(p: &str, line: Option<u32>, col: Option<u32>) -> LitTarget {
+        LitTarget::File {
+            path: PathBuf::from(p),
+            line,
+            col,
+        }
+    }
+
+    #[test]
+    fn r3_1_a_resolved_path_lights_when_no_url_is_under_the_pointer() {
+        let s = snap("/tmp/a.rs https://a.com/x");
+        let calls = std::cell::Cell::new(0u32);
+        let finds_a = |t: &str, _: Option<&Path>, _: Option<&Path>| {
+            calls.set(calls.get() + 1);
+            (t == "/tmp/a.rs").then(|| PathBuf::from(t))
+        };
+        let mut h = HoverState::default();
+
+        // Over the path: its span, with the resolved target.
+        let u = h.on_modifier(pinput(true, (3, 0), &s, None, &finds_a));
+        assert_eq!(lit_target(&u), Some(&file("/tmp/a.rs", None, None)));
+        match &u {
+            Update::Set(Some(span)) => assert_eq!((span.start, span.end), ((0, 0), (8, 0))),
+            other => panic!("expected a lit path, got {other:?}"),
+        }
+        assert_eq!(calls.get(), 1);
+
+        // Over the URL: the URL, and the resolver is never asked — `link_at` came first.
+        let u = h.on_pointer(pinput(true, (14, 0), &s, None, &finds_a));
+        assert_eq!(
+            lit_target(&u),
+            Some(&LitTarget::Url("https://a.com/x".into()))
+        );
+        assert_eq!(
+            calls.get(),
+            1,
+            "a URL under the pointer costs no resolution"
+        );
+
+        // ⌘ up: nothing lights and nothing is scanned or resolved.
+        let scans = h.scan_count();
+        assert_eq!(
+            h.on_modifier(pinput(false, (3, 0), &s, None, &finds_a)),
+            Update::Set(None)
+        );
+        assert_eq!(
+            h.on_pointer(pinput(false, (4, 0), &s, None, &finds_a)),
+            Update::Unchanged
+        );
+        assert_eq!(h.scan_count(), scans, "no scan with ⌘ up");
+        assert_eq!(calls.get(), 1, "no resolution with ⌘ up");
+    }
+
+    #[test]
+    fn r3_1_a_line_suffix_rides_on_the_lit_target() {
+        let s = snap("--> src/x.rs:12:5");
+        let finds = |t: &str, cwd: Option<&Path>, _: Option<&Path>| {
+            (t == "src/x.rs").then(|| cwd.unwrap_or(Path::new("/")).join(t))
+        };
+        let mut h = HoverState::default();
+        let u = h.on_modifier(pinput(true, (6, 0), &s, Some(Path::new("/w")), &finds));
+        assert_eq!(
+            lit_target(&u),
+            Some(&file("/w/src/x.rs", Some(12), Some(5)))
+        );
+        match &u {
+            Update::Set(Some(span)) => assert_eq!(span.end, (16, 0), "the suffix is underlined"),
+            other => panic!("expected a lit path, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn r3_2_an_unresolvable_path_does_not_light() {
+        let s = snap("https://a.com/x src/nope.rs");
+        let calls = std::cell::Cell::new(0u32);
+        let finds_nothing = |_: &str, _: Option<&Path>, _: Option<&Path>| {
+            calls.set(calls.get() + 1);
+            None
+        };
+        let mut h = HoverState::default();
+        // Something lit first, so the move onto the dead path has a value to report.
+        assert!(lit_url(&h.on_modifier(pinput(true, (3, 0), &s, None, &finds_nothing))).is_some());
+        assert_eq!(
+            h.on_pointer(pinput(true, (20, 0), &s, None, &finds_nothing)),
+            Update::Set(None)
+        );
+        assert_eq!(calls.get(), 1, "it was asked, and said no");
+
+        // From a clear state the same miss writes nothing: already dark.
+        let mut fresh = HoverState::default();
+        assert_eq!(
+            fresh.on_modifier(pinput(true, (20, 0), &s, None, &finds_nothing)),
+            Update::Unchanged
+        );
+    }
+
+    #[test]
+    fn r3_3_a_snapshot_edge_with_an_unchanged_token_and_cwd_reuses_the_resolution() {
+        let mut t = Terminal::new(40, 6, Color(0xE0E0E0), Color(0x101010));
+        t.advance(b"/tmp/a.rs /tmp/b.rs");
+        let calls = std::cell::Cell::new(0u32);
+        let counting = |t: &str, _: Option<&Path>, _: Option<&Path>| {
+            calls.set(calls.get() + 1);
+            Some(PathBuf::from(t))
+        };
+        let cwd = Some(Path::new("/w"));
+        let mut h = HoverState::default();
+        let first = t.snapshot();
+        assert!(lit_target(&h.on_modifier(pinput(true, (3, 0), &first, cwd, &counting))).is_some());
+        let base = calls.get();
+        assert_eq!(base, 1);
+
+        // Three snapshot edges: output arrives below, the token under the pointer stays.
+        for i in 0..3 {
+            t.advance(format!("\r\nline {i}").as_bytes());
+            let s = t.snapshot();
+            let u = h.on_snapshot(pinput(true, (3, 0), &s, cwd, &counting));
+            assert_eq!(lit_target(&u), Some(&file("/tmp/a.rs", None, None)));
+        }
+        assert_eq!(calls.get() - base, 0, "snapshot edges reuse the cache");
+
+        // A pointer edge onto a different token resolves, once.
+        let s = t.snapshot();
+        let u = h.on_pointer(pinput(true, (13, 0), &s, cwd, &counting));
+        assert_eq!(lit_target(&u), Some(&file("/tmp/b.rs", None, None)));
+        assert_eq!(calls.get() - base, 1);
+    }
+
+    #[test]
+    fn r3_3_a_snapshot_edge_resolves_again_when_the_token_or_cwd_changed() {
+        let mut t = Terminal::new(40, 6, Color(0xE0E0E0), Color(0x101010));
+        t.advance(b"src/a.rs");
+        let calls = std::cell::Cell::new(0u32);
+        let counting = |t: &str, _: Option<&Path>, _: Option<&Path>| {
+            calls.set(calls.get() + 1);
+            Some(PathBuf::from(t))
+        };
+        let mut h = HoverState::default();
+        let s = t.snapshot();
+        h.on_modifier(pinput(true, (2, 0), &s, Some(Path::new("/w")), &counting));
+        assert_eq!(calls.get(), 1);
+
+        // Same token, new cwd (a `cd` landed): resolve again.
+        h.on_snapshot(pinput(true, (2, 0), &s, Some(Path::new("/v")), &counting));
+        assert_eq!(calls.get(), 2, "a changed cwd misses the cache");
+
+        // Same cwd, new token under the stationary pointer: resolve again.
+        t.advance(b"\x1b[2J\x1b[Hsrc/b.rs");
+        let s = t.snapshot();
+        h.on_snapshot(pinput(true, (2, 0), &s, Some(Path::new("/v")), &counting));
+        assert_eq!(calls.get(), 3, "a changed token misses the cache");
+
+        // A pointer or modifier edge never trusts the cache, even on the same token.
+        h.on_modifier(pinput(true, (2, 0), &s, Some(Path::new("/v")), &counting));
+        assert_eq!(calls.get(), 4, "a modifier edge resolves again");
+    }
+
+    #[test]
+    fn a_url_still_wins_over_a_path_on_the_same_cell() {
+        // file-viewer constraint "URL ⌘-click is unchanged": `path_at` would take the
+        // URL for a path, so the order of the two scans is the whole guarantee.
+        let s = snap("HTTPS://A.COM/x.rs");
+        let always = |t: &str, _: Option<&Path>, _: Option<&Path>| Some(PathBuf::from(t));
+        let mut h = HoverState::default();
+        let u = h.on_modifier(pinput(true, (3, 0), &s, None, &always));
+        assert_eq!(
+            lit_target(&u),
+            Some(&LitTarget::Url("HTTPS://A.COM/x.rs".into()))
+        );
+    }
+
+    #[test]
+    fn a_lit_path_passes_the_same_open_gate_as_a_url() {
+        // file-viewer D3: `url_to_open` gates a file exactly as it gates a URL.
+        let span = LitSpan {
+            start: (0, 0),
+            end: (8, 0),
+            target: file("/tmp/a.rs", Some(3), None),
+        };
+        assert_eq!(
+            url_to_open(click(Some(span.clone()))),
+            Some(file("/tmp/a.rs", Some(3), None))
+        );
+        for (press, release, moved) in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            assert_eq!(
+                url_to_open(ClickInput {
+                    cmd_at_press: press,
+                    cmd_at_release: release,
+                    drag_moved: moved,
+                    lit: Some(span.clone()),
+                }),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_on_disk_lights_a_real_file_and_never_a_directory() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(
+            resolve_on_disk("Cargo.toml", Some(manifest), None),
+            Some(manifest.join("Cargo.toml"))
+        );
+        assert_eq!(resolve_on_disk("src", Some(manifest), None), None);
+        // From `src/`, the parent walk finds the crate's manifest one level up.
+        assert_eq!(
+            resolve_on_disk("Cargo.toml", Some(&manifest.join("src")), None),
+            Some(manifest.join("Cargo.toml"))
+        );
     }
 }

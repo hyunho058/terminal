@@ -39,9 +39,19 @@ objc2-app-kit = { version = "0.3.2", features = [
 objc2-foundation = { version = "0.3.2", features = ["NSGeometry"] }
 pollster = "1.0.1"
 renderer.workspace = true
+# file-viewer D7: highlighting with the pure-Rust regex backend (no Oniguruma C build),
+# and bat's extended syntax set (TypeScript, TOML, Dockerfile, …) from `two-face`.
+syntect = { version = "5.3.0", default-features = false, features = [
+    "parsing",
+    "default-themes",
+    "regex-fancy",
+] }
 term-core.workspace = true
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
+# file-viewer D11: the column rule, the same crate and version term-core's grid uses.
+unicode-width = "0.2.0"
 winit = "0.30.13"
 
 [dev-dependencies]

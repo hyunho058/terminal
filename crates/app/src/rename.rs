@@ -521,6 +521,12 @@ impl Overlay for RenameOverlay {
             // consuming it here would silently eat the launch restore. Matched explicitly
             // rather than by a wildcard so the next command added still forces a decision.
             OverlayCommand::RestoreMonitor { .. } => Handled::Passthrough,
+            // Addressed to the file viewer (file-viewer D4/D5), which sits at priority 400,
+            // above this overlay, and always consumes both — so neither normally reaches
+            // here. Passed through, never consumed, for the reason `RestoreMonitor` is.
+            OverlayCommand::OpenFile { .. } | OverlayCommand::WindowCells(_) => {
+                Handled::Passthrough
+            }
         }
     }
 }

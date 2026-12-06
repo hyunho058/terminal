@@ -55,7 +55,8 @@ use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::drag::{self, SelectionDrag};
 use crate::hyperlink::{
-    frame_rescans, url_to_open, ClickInput, HoverInput, HoverState, LinkTrigger, Opener, Update,
+    click_target, frame_rescans, resolve_on_disk, url_to_open, ClickInput, ClickTarget, HoverInput,
+    HoverState, LinkTrigger, Opener, Update,
 };
 use crate::ime_chord::{self, CmdEventFacts, Replay};
 use crate::input::{
@@ -69,7 +70,7 @@ use crate::input::{
 };
 use crate::seam::{
     AppCtx, AppRequest, Handled, InputRouter, KeyInput, OverlayCommand, OverlayHost, Registrations,
-    WriteProbe,
+    WindowCells, WriteProbe,
 };
 use crate::session::{Session, TabId, WakeSource};
 use crate::settings_menu::MenuCommand;
@@ -1674,6 +1675,7 @@ impl Running {
         self.publish_scroll();
         self.refresh_hover();
         self.update_ime_cursor_area();
+        self.send_window_cells();
         self.redraw();
         self.persist_font_size();
     }
@@ -1699,7 +1701,30 @@ impl Running {
     /// Which gesture a left-release belongs to (tab-resize D17/R7.3) — the guard both
     /// `Released` arms read, so their precedence is a tested rule rather than source order.
     fn release_target(&self) -> ReleaseTarget {
-        input::release_target(self.resize_drag.is_some(), self.dragging)
+        input::release_target(
+            self.resize_drag.is_some(),
+            self.dragging,
+            self.overlays.covering_visible(),
+        )
+    }
+
+    /// The whole window as a grid of terminal cells (file-viewer D5) — what a full-window
+    /// overlay lays itself out against.
+    fn window_cells(&self) -> WindowCells {
+        let size = self.window.inner_size();
+        window_cells(
+            [size.width as f32, size.height as f32],
+            self.renderer.cell_size(),
+        )
+    }
+
+    /// Tell the overlays the window's cell grid (file-viewer D5). Called from **every**
+    /// place the viewport or the cell size changes — `Resized`, `ScaleFactorChanged`, a
+    /// font chord and a config reload — so an open viewer re-wraps and a later open starts
+    /// from the current size.
+    fn send_window_cells(&mut self) {
+        let cells = self.window_cells();
+        self.overlays.command(&OverlayCommand::WindowCells(cells));
     }
 
     /// Arm a chrome edge resize at the current pointer (tab-resize D9/D17/R7.1; panel edge
@@ -2061,13 +2086,28 @@ impl Running {
             self.mouse_reported,
             self.tabs.active().terminal.mouse_protocol(),
         );
+        let cmd_held = self.mods.super_key() && !drag_owned;
+        // The active tab's cwd and `$HOME` for a path token (file-viewer D2). Read only
+        // with ⌘ held: `Session::cwd` may ask the kernel for the shell's cwd, and with ⌘
+        // up no scan runs to use it.
+        let (cwd, home) = if cmd_held {
+            (
+                self.tabs.active_cwd(&self.tabmeta_snapshot),
+                std::env::var_os("HOME").map(PathBuf::from),
+            )
+        } else {
+            (None, None)
+        };
         let input = HoverInput {
-            cmd_held: self.mods.super_key() && !drag_owned,
+            cmd_held,
             pointer_inside: self.pointer_inside,
             cell,
             // The snapshot on *screen* — not `terminal.snapshot()`, which would clone
             // the whole cell vector on every pointer move (D11).
             snapshot: self.last_snapshot.as_ref(),
+            cwd: cwd.as_deref(),
+            home: home.as_deref(),
+            resolve: &resolve_on_disk,
         };
         let update = match trigger {
             LinkTrigger::Pointer => self.link_hover.on_pointer(input),
@@ -2617,6 +2657,8 @@ impl ApplicationHandler<UserEvent> for App {
                         &mut inner.tabs,
                         &inner.preedit_handle,
                     );
+                    // A reload can change the font size, and so the cell size (file-viewer D5).
+                    inner.send_window_cells();
                     // A reload can change show_git_branch (card height) or width_px (inset),
                     // both of which move max_scroll; refresh the cached section, re-clamp,
                     // and re-resolve hover under the stationary pointer (D10/D8).
@@ -3011,6 +3053,19 @@ impl ApplicationHandler<UserEvent> for App {
                 inner.refresh_link_hover(LinkTrigger::Snapshot);
             }
 
+            // A release with a covering overlay up and no grid gesture armed (file-viewer
+            // D8, R9.4) ends the press that overlay took — before and instead of the
+            // selection/URL arm, so a release over the viewer never opens a link under it.
+            // An armed grid drag still ends below, through `Selection`.
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } if inner.release_target() == ReleaseTarget::Overlay => {
+                let p = [inner.last_cursor.0 as f32, inner.last_cursor.1 as f32];
+                inner.overlays.release_covering(p);
+            }
+
             // End a resize (tab-resize D17/R7.3). A SEPARATE arm placed BEFORE the
             // selection one — not a `||`-widened guard on it: Rust runs exactly one match
             // arm, so a widened guard would swallow the selection release too if both were
@@ -3050,7 +3105,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // that tab's selection.
                 let active = inner.tabs.active().id;
                 let is_click = drag::is_click(inner.drag, active);
-                let url = url_to_open(ClickInput {
+                let target = url_to_open(ClickInput {
                     cmd_at_press: inner.link_cmd_at_press,
                     cmd_at_release: inner.mods.super_key(),
                     drag_moved: !is_click,
@@ -3058,7 +3113,7 @@ impl ApplicationHandler<UserEvent> for App {
                 });
                 let should_snap = should_snap_on_click(
                     is_click,
-                    url.is_some(),
+                    target.is_some(),
                     &inner.mods,
                     inner.tabs.active().terminal.at_bottom(),
                 );
@@ -3090,11 +3145,24 @@ impl ApplicationHandler<UserEvent> for App {
                 if should_snap {
                     inner.snap_tab_to_live(active);
                 }
-                // Last, so the browser handoff cannot reorder anything above it. The
-                // URL goes to macOS and nothing else happens: no PTY write, no grid
-                // change, and a failure is logged and silent (hyperlinks D10).
-                if let Some(url) = url {
-                    inner.opener.open(&url);
+                // Last, so the handoff cannot reorder anything above it. A URL goes to
+                // macOS and nothing else happens: no PTY write, no grid change, and a
+                // failure is logged and silent (hyperlinks D10). A path goes to the
+                // viewer, never to `Opener` (file-viewer D3), sized to the window now.
+                if let Some(target) = target {
+                    match click_target(&target) {
+                        ClickTarget::Url(url) => inner.opener.open(&url),
+                        ClickTarget::File { path, line, col } => {
+                            let cells = inner.window_cells();
+                            inner.overlays.command(&OverlayCommand::OpenFile {
+                                path,
+                                line,
+                                col,
+                                cells,
+                            });
+                            inner.redraw();
+                        }
+                    }
                 }
             }
 
@@ -3153,6 +3221,15 @@ impl ApplicationHandler<UserEvent> for App {
                 inner.scroll = sidebar_layout::clamp_scroll(inner.scroll, &inp);
                 inner.publish_scroll();
                 inner.refresh_hover();
+                inner.send_window_cells();
+                inner.redraw();
+            }
+
+            // A move to a display of another density (file-viewer D5). The physical size
+            // that follows arrives as its own `Resized`; this only makes sure the viewer
+            // hears the change even when the window's physical size happens not to move.
+            WindowEvent::ScaleFactorChanged { .. } => {
+                inner.send_window_cells();
                 inner.redraw();
             }
 
@@ -3551,6 +3628,27 @@ fn target_font_size(current_pt: f32, action: FontAction) -> f32 {
     }
 }
 
+/// The window as a grid of `cell`-sized cells (file-viewer D5): `cols = floor(w / cell_w)`
+/// and `rows = floor(h / cell_h)`, all in physical px, over the **whole** viewport — the
+/// sidebar and an open ai-monitor included, since the viewer covers them too.
+///
+/// A degenerate cell (zero, negative or NaN, as before the first font load) gives a
+/// 0 × 0 grid rather than an infinite one; `as u16` saturates, so a huge window cannot wrap.
+fn window_cells(viewport: [f32; 2], cell: (f32, f32)) -> WindowCells {
+    let fit = |len: f32, unit: f32| {
+        if unit > 0.0 {
+            (len / unit).floor() as u16
+        } else {
+            0
+        }
+    };
+    WindowCells {
+        cols: fit(viewport[0], cell.0),
+        rows: fit(viewport[1], cell.1),
+        cell: [cell.0, cell.1],
+    }
+}
+
 /// The renderer-and-tabs half of a font chord (terminal-font-size R0.1, R4.1–R4.4): step
 /// the size, and refit every tab when the grid actually changed. Returns `false` on a
 /// boundary no-op, before anything is touched. That early return is what keeps `Cmd+0`
@@ -3606,6 +3704,32 @@ fn should_clear_font_override(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn window_cells_floors_the_whole_viewport_into_cells() {
+        // file-viewer D5: floor, not round — a partial cell at the edge is not a column.
+        let c = super::window_cells([1000.0, 610.0], (16.0, 30.0));
+        assert_eq!((c.cols, c.rows), (62, 20));
+        assert_eq!(c.cell, [16.0, 30.0]);
+        // Exact multiples land on the boundary, not one short.
+        let c = super::window_cells([160.0, 300.0], (16.0, 30.0));
+        assert_eq!((c.cols, c.rows), (10, 10));
+        // A cell bigger than the window fits none.
+        let c = super::window_cells([10.0, 10.0], (16.0, 30.0));
+        assert_eq!((c.cols, c.rows), (0, 0));
+    }
+
+    #[test]
+    fn window_cells_survives_a_degenerate_cell() {
+        let c = super::window_cells([1000.0, 600.0], (0.0, f32::NAN));
+        assert_eq!((c.cols, c.rows), (0, 0));
+        let c = super::window_cells([1.0e9, 1.0e9], (1.0, 1.0));
+        assert_eq!(
+            (c.cols, c.rows),
+            (u16::MAX, u16::MAX),
+            "saturates, never wraps"
+        );
+    }
+
     use super::*;
 
     // ---- session-flow-graph D5: a card menu survives the graph ----

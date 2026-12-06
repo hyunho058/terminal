@@ -30,7 +30,7 @@ pub use grid::{
     Cell, CellAttrs, Color, CommandEnd, Cursor, Grid, MouseEncoding, MouseProtocol, SYNC_STALE,
 };
 pub use image::{Decoded, ImageLayer, Placement};
-pub use links::{link_at, LinkSpan};
+pub use links::{link_at, path_at, LinkSpan, PathSpan};
 pub use pty::Pty;
 pub use scrollback::History;
 pub use selection::{ContentSelection, Point, Selection};

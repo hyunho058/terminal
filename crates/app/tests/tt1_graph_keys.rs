@@ -132,15 +132,27 @@ fn r1_3_closed_graph_passes_other_keys_through() {
 #[test]
 fn r1_4_graph_priority_is_300_and_highest() {
     let overlays = feature_overlays(None, no_deadline());
-    // The graph is the one registered overlay that covers the window (D4/D6).
-    let graphs: Vec<i32> = overlays
+    // The graph covers the window (D4/D6), and so does the file viewer above it at 400
+    // (file-viewer D1): the covering set is exactly those two, and the graph is the 300.
+    let covering: Vec<i32> = overlays
         .iter()
         .filter(|o| o.covers_window())
         .map(|o| o.priority())
         .collect();
-    assert_eq!(graphs.len(), 1, "expected exactly one FlowOverlay");
-    let graph_prio = graphs[0];
-    assert_eq!(graph_prio, 300);
+    assert_eq!(
+        covering,
+        vec![400, 300],
+        "expected exactly the file viewer (400) and the FlowOverlay (300) to cover the window"
+    );
+    let graph = overlays
+        .iter()
+        .find(|o| o.priority() == 300)
+        .expect("the FlowOverlay is registered at 300");
+    assert!(
+        graph.covers_window(),
+        "the overlay at 300 must be the FlowOverlay"
+    );
+    let graph_prio = graph.priority();
 
     let others: Vec<i32> = overlays
         .iter()
@@ -178,7 +190,18 @@ fn r1_5_restore_opens_the_monitor_and_leaves_the_graph_closed() {
 
     let graph = overlays
         .iter()
-        .find(|o| o.covers_window())
-        .expect("the FlowOverlay is registered");
+        .find(|o| o.priority() == 300)
+        .expect("the FlowOverlay is registered at 300");
+    assert!(
+        graph.covers_window(),
+        "the overlay at 300 must be the FlowOverlay"
+    );
     assert!(!graph.visible(), "the restore opened the graph");
+    // The file viewer above it sees the restore first and must pass it through unopened
+    // (file-viewer D4).
+    let viewer = overlays
+        .iter()
+        .find(|o| o.priority() == 400)
+        .expect("the file viewer is registered at 400");
+    assert!(!viewer.visible(), "the restore opened the file viewer");
 }

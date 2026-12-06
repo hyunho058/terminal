@@ -2,8 +2,8 @@
 //! dock is the ai-monitor's alone again (D4). The monitor's chord toggles the monitor
 //! only, and opening or closing the graph never touches the monitor's state.
 //!
-//! The graph overlay is taken from `app::feature_overlays(..)` — the one overlay that
-//! `covers_window()` — rather than built through a constructor, so these tests drive the
+//! The graph overlay is taken from `app::feature_overlays(..)` — the window-covering
+//! overlay at priority 300 — rather than built through a constructor, so these tests drive the
 //! overlay the app actually ships. Both overlays are dispatched through the real
 //! `OverlayHost`, in its priority order; [`Shared`] forwards to them so each one's
 //! `visible()` stays readable after the host takes ownership.
@@ -74,18 +74,30 @@ impl Overlay for Shared {
     }
 }
 
-/// The shipped graph overlay: the one registered overlay that covers the window.
+/// The shipped graph overlay: the registered window-covering overlay at priority 300. The
+/// file viewer (file-viewer D1) also covers the window, at 400, so the covering set is
+/// exactly those two and the graph is picked by its priority.
 fn graph() -> Cell {
-    let mut graphs: Vec<Box<dyn Overlay>> = feature_overlays(None, no_deadline())
-        .into_iter()
+    let overlays = feature_overlays(None, no_deadline());
+    let covering: Vec<i32> = overlays
+        .iter()
         .filter(|o| o.covers_window())
+        .map(|o| o.priority())
         .collect();
     assert_eq!(
-        graphs.len(),
-        1,
-        "expected exactly one window-covering overlay"
+        covering,
+        vec![400, 300],
+        "expected exactly the file viewer (400) and the graph (300) to cover the window"
     );
-    Rc::new(RefCell::new(graphs.remove(0)))
+    let graph = overlays
+        .into_iter()
+        .find(|o| o.priority() == 300)
+        .expect("the graph is registered at 300");
+    assert!(
+        graph.covers_window(),
+        "the overlay at 300 must be the graph"
+    );
+    Rc::new(RefCell::new(graph))
 }
 
 /// A host holding a closed ai-monitor and a closed graph, plus handles on both.
