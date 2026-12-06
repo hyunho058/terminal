@@ -42,6 +42,10 @@ const PRIORITY: i32 = 400;
 
 /// Shown centred from the open until the document or a failure arrives (D9).
 const LOADING: &str = "Loading…";
+/// Appended to the header once the worker has died with a document on screen (D9).
+const STOPPED: &str = "highlighting and search stopped";
+/// The search counter after that, for a query the dead worker never answered (D9).
+const SEARCH_UNAVAILABLE: &str = "search unavailable";
 
 /// A document position: `(line, char)`, both 0-based (D11).
 type Pos = (usize, usize);
@@ -521,6 +525,9 @@ struct View {
     selection: Option<(Pos, Pos)>,
     /// Where the press that is still down started.
     drag: Option<Pos>,
+    /// The worker died after the document was shown (see `worker_lost`): the document
+    /// stays, and the header and search counter say what stopped.
+    stopped: bool,
 }
 
 impl View {
@@ -539,6 +546,7 @@ impl View {
             search: Search::default(),
             selection: None,
             drag: None,
+            stopped: false,
         }
     }
 
@@ -596,7 +604,8 @@ impl View {
 
     /// The worker's channel disconnected while this open was live (see `poll`): log it once
     /// and stop listening. With nothing on screen yet it is D9's `Cannot read {name}`; a
-    /// document already shown stays, and only its highlighting and search stop.
+    /// document already shown stays, and the header and search counter say that its
+    /// highlighting and search stopped (never silence, the Constraints).
     fn worker_lost(&mut self) {
         self.rx = None;
         if self.doc.is_none() && self.message.is_none() {
@@ -610,6 +619,7 @@ impl View {
                 path = %self.path.display(),
                 "file viewer: the worker stopped; highlighting and search stop with it"
             );
+            self.stopped = true;
         }
     }
 
@@ -1037,12 +1047,16 @@ impl View {
         };
         FileViewModel {
             visible: true,
-            header: header(&self.path, self.doc.as_ref(), cells.cols),
+            header: header(&self.path, self.doc.as_ref(), self.stopped, cells.cols),
             rows,
             search_bar: self.search.open.then(|| SearchBar {
                 query: self.search.query.clone(),
                 preedit: self.search.preedit.clone(),
-                counter: self.search.counter(),
+                counter: if self.stopped && !self.search.answered && !self.search.query.is_empty() {
+                    SEARCH_UNAVAILABLE.to_owned()
+                } else {
+                    self.search.counter()
+                },
                 replace_on_type: self.search.replace_on_type,
             }),
             message,
@@ -1241,16 +1255,22 @@ fn tail_fit(s: &str, max: usize) -> String {
 }
 
 /// Header row 0 (D5): the `~`-shortened path, head-truncated with `…` to fit, then the
-/// language and the line count once the document is known. The layer draws it from column
-/// 1, so one column is kept free at each end.
-fn header(path: &Path, doc: Option<&Doc>, cols: u16) -> String {
+/// language and the line count once the document is known, then `STOPPED` once the worker
+/// has died under it (D9). The layer draws it from column 1, so one column is kept free at
+/// each end.
+fn header(path: &Path, doc: Option<&Doc>, stopped: bool, cols: u16) -> String {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let shown = crate::sidebar_model::display_cwd(path, home.as_deref());
     let avail = usize::from(cols.saturating_sub(2));
     let suffix = doc.map_or_else(String::new, |d| {
         let n = d.lines.len();
         let unit = if n == 1 { "line" } else { "lines" };
-        format!("  {}  {n} {unit}", d.language)
+        let notice = if stopped {
+            format!("  · {STOPPED}")
+        } else {
+            String::new()
+        };
+        format!("  {}  {n} {unit}{notice}", d.language)
     });
     let suffix_w = str_cols(&suffix);
     if str_cols(&shown) + suffix_w <= avail {
@@ -1621,8 +1641,8 @@ mod tests {
         assert!(!o.poll());
     }
 
-    /// Poll until `poll` has found the worker gone, which changes no model when a document is
-    /// already shown.
+    /// Poll until `poll` has found the worker gone (counted in the test hooks, so a test need
+    /// not guess which model change marks it).
     fn poll_until_lost(o: &mut FileViewerOverlay) {
         let deadline = Instant::now() + WAIT;
         while o.test.lost == 0 {
@@ -1662,8 +1682,9 @@ mod tests {
         assert_eq!(o.test.lost, 1, "logged once");
     }
 
-    /// A worker that dies after the document arrived leaves the document on screen; only
-    /// search (and highlighting) stop. Logged once.
+    /// Never silence, after the document too: a worker that dies once the document is shown
+    /// leaves it on screen, and the header and the search counter say that highlighting and
+    /// search stopped. Logged once.
     #[test]
     fn a_worker_that_dies_after_the_document_keeps_it_shown() {
         let dir = TempDir::new("died-late");
@@ -1675,18 +1696,34 @@ mod tests {
         o.test.tx = None;
         poll_until(&mut o, &h, "the document", loaded);
         let shown = h.model().rows;
+        let live_header = h.model().header;
+        assert!(!live_header.contains(STOPPED), "{live_header}");
         press(&mut o, &cmd("f"));
         press(&mut o, &ch("a"));
+        assert_eq!(counter(&h), "", "unanswered, and the worker still alive");
         poll_until_lost(&mut o);
         let m = h.model();
         assert_eq!(m.message, None, "no failure replaces the document");
         assert_eq!(m.rows, shown);
-        assert_eq!(counter(&h), "", "the search was never answered");
+        // The notice follows the language and line count; the path gives way to it.
+        assert!(
+            m.header
+                .ends_with(&format!("Plain Text  3 lines  · {STOPPED}")),
+            "{}",
+            m.header
+        );
+        assert_eq!(counter(&h), SEARCH_UNAVAILABLE);
         assert!(!o.poll());
         assert_eq!(o.test.lost, 1, "logged once");
+        // A new query has nobody to answer it either.
         press(&mut o, &ch("b"));
+        assert_eq!(counter(&h), SEARCH_UNAVAILABLE);
         assert!(!o.poll());
         assert_eq!(o.test.lost, 1);
+        // An emptied query says nothing, as before.
+        press(&mut o, &named(NamedKey::Backspace));
+        press(&mut o, &named(NamedKey::Backspace));
+        assert_eq!(counter(&h), "");
     }
 
     /// D11 with the bar closed: a `Matches` that lands after Esc is kept for Cmd+G but does
@@ -1796,10 +1833,10 @@ mod tests {
         };
         let path = Path::new("/very/long/directory/name/file.rs");
         assert_eq!(
-            header(path, Some(&doc), 80),
+            header(path, Some(&doc), false, 80),
             "/very/long/directory/name/file.rs  Rust  3 lines"
         );
-        let short = header(path, Some(&doc), 30);
+        let short = header(path, Some(&doc), false, 30);
         // 28 columns: the 15-column suffix leaves 13 for `…` and the path's tail.
         assert_eq!(short, "…name/file.rs  Rust  3 lines", "{short}");
     }
