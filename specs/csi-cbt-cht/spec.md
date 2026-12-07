@@ -40,13 +40,13 @@ Done when: All listed CSI, ESC, and C0 sequences are handled in `term-core` with
 - **Status**: assumed
 - **Rationale**: Keep fixed every-8-column tab stops (`0, 8, 16, ...`) rather than adding a dynamic per-column tab-stop table (`HTS` `ESC H` / `TBC` `CSI Ps g` / `DECST8C` `CSI ? 5 W`). `Grid::tab_forward(&mut self, n: u16)` computes `(col / 8).saturating_add(n.max(1)).saturating_mul(8).min(self.cols - 1)` and routes through `move_to(target_col, row)` (clamping to `cols - 1`, never wrapping/scrolling, clearing `pending_wrap`); existing `Grid::tab()` delegates to `tab_forward(1)` (also removing the latent `u16` overflow in `(col / 8 + 1) * 8`). `Grid::tab_backward(&mut self, n: u16)` computes `if col == 0 { 0 } else { ((col - 1) / 8).saturating_sub(n.max(1) - 1) * 8 }` and routes through `move_to(target_col, row)` (clamping to `0`, staying on the current row, clearing `pending_wrap`). `CSI ? 5 W` (DECST8C) remains ignored by the existing `?` guard in `parser.rs:485-488`, which is exact because stops are permanently every 8 columns. **Rejected alternative (and steelman)**: A dynamic tab-stop `Vec<bool>` with `HTS`/`TBC`/`DECST8C` plus resize/RIS lifecycle — a strong counterargument is that programs setting custom stops (e.g., `tabs 4` or `ESC H`) will land on 8-column stops instead of custom ones. Rejected here because (1) `agy` explicitly resets stops to every 8 columns (`CSI ? 5 W`) and `xterm-256color` terminfo advertises `it#8`, (2) `HTS`/`TBC` are not in the request's sequence list, and (3) encapsulating the calculation inside `tab_forward`/`tab_backward` allows dropping in a dynamic table later without changing parser dispatch or any public signature.
 
-### D2: CNL (`CSI Pn E`) and CPL (`CSI Pn F`) move to column 0 and clamp to screen bounds without scrolling
-- **Status**: assumed
-- **Rationale**: `CSI Pn E` (CNL) moves down `n = Pn.max(1)` rows via `move_to(0, cur.row.saturating_add(n))` (clamped to `rows - 1`, column 0, clearing `pending_wrap`, never scrolling). `CSI Pn F` (CPL) moves up `n = Pn.max(1)` rows via `move_to(0, cur.row.saturating_sub(n))` (clamped to `0`, column 0, clearing `pending_wrap`, never scrolling). **Rejected alternative**: Clamping CNL/CPL to DECSTBM scroll margins or scrolling at the bottom margin — rejected because ECMA-48 CNL/CPL never scroll, and `term-core`'s existing `CUU` (`A`) and `CUD` (`B`) in `parser.rs:502-511` clamp to screen bounds `0..rows-1` via `move_to` (DECOM origin mode is an explicit non-goal in `parser.rs:17`).
+### D2: CNL (`CSI Pn E`), CPL (`CSI Pn F`), and VPR (`CSI Pn e`) clamp to DECSTBM scroll-region margins when starting inside/at-or-before the margin without scrolling
+- **Status**: resolved (updated per PR #74 review)
+- **Rationale**: `CSI Pn E` (CNL) and `CSI Pn e` (VPR) call `Grid::cursor_down_clamped(n, reset_col)`: when `cursor.row <= scroll_bottom`, clamp to `scroll_bottom`; when already below `scroll_bottom`, clamp to `rows - 1` (never scrolling, clearing `pending_wrap`, setting col 0 for CNL or keeping col for VPR). `CSI Pn F` (CPL) calls `Grid::cursor_prev_line(n)`: when `cursor.row >= scroll_top`, clamp to `scroll_top`; when already above `scroll_top`, clamp to `0` (never scrolling, clearing `pending_wrap`, setting col 0). This matches xterm so an app with `CSI t;b r` and a status line below or header above the region cannot have `CNL`/`CPL`/`VPR` escape the region and overwrite it. Existing `CUU` (`A`) and `CUD` (`B`) predate this PR and are left unchanged.
 
-### D3: HPA (``CSI Pn ` ``), HPR (`CSI Pn a`), and VPR (`CSI Pn e`) share plain CSI arms with CHA (`G`), CUF (`C`), and CUD (`B`)
-- **Status**: resolved
-- **Rationale**: Merge `` '`' `` with `'G'` (absolute 1-based column, clamped to `cols - 1`), `'a'` with `'C'` (relative right, clamped to `cols - 1`), and `'e'` with `'B'` (relative down, clamped to `rows - 1`) in `Performer::csi_dispatch`. Default `Pn` is `1` and `0` maps to `1`; all route through `move_to`, clearing `pending_wrap`. **Rejected alternative**: Separate duplicated match arms — rejected because shared arms guarantee exact ECMA-48 alias equivalence and avoid duplicate branches in mutation testing.
+### D3: HPA (``CSI Pn ` ``) and HPR (`CSI Pn a`) share plain CSI arms with CHA (`G`) and CUF (`C`); VPR (`CSI Pn e`) dispatches via `cursor_down_clamped`
+- **Status**: resolved (updated per PR #74 review)
+- **Rationale**: Merge `` '`' `` with `'G'` (absolute 1-based column, clamped to `cols - 1`) and `'a'` with `'C'` (relative right, clamped to `cols - 1`) in `Performer::csi_dispatch`. Dispatch `'e'` (VPR) through `Grid::cursor_down_clamped(first.unwrap_or(1), false)` so it matches `CUD` on a full screen while stopping at `scroll_bottom` inside a DECSTBM region (D2). Default `Pn` is `1` and `0` maps to `1`; all route through `move_to`, clearing `pending_wrap`.
 
 ### D4: REP (`CSI Pn b`) tracks `last_printed: Option<char>` on `Grid` and replays through `Grid::print`
 - **Status**: assumed
@@ -74,7 +74,7 @@ Done when: All listed CSI, ESC, and C0 sequences are handled in `term-core` with
 
 ## Known Gaps
 - Custom tab stops (`HTS` `ESC H`, `TBC` `CSI Ps g`, and dynamic `DECST8C` `CSI ? 5 W` reset) are not implemented; `Grid` uses fixed 8-column stops (D1). Programs using custom non-8 tab stops will still snap to 8-column boundaries until a dynamic tab-stop table is added.
-- DECOM (Origin Mode, `?6h`) and left/right margins (DECSLRM) remain unimplemented (`parser.rs:17`), so `CNL`/`CPL`/`HPA`/`HPR`/`VPR`/`CBT`/`CHT` clamp to full screen columns/rows rather than margin bounds (consistent with existing `CUU`/`CUD`/`CUF`/`CUB`/`CHA`/`VPA`).
+- DECOM (Origin Mode, `?6h`) and left/right margins (DECSLRM) remain unimplemented (`parser.rs:17`), so horizontal moves (`HPA`/`HPR`/`CBT`/`CHT`) clamp to full screen columns; vertical moves `CNL`/`CPL`/`VPR` clamp to DECSTBM `scroll_top`/`scroll_bottom` (D2), while pre-existing `CUU` (`A`) and `CUD` (`B`) remain clamped to screen rows.
 
 ## Requirements
 
@@ -124,20 +124,20 @@ Done when: All listed CSI, ESC, and C0 sequences are handled in `term-core` with
 
 ### R2: Line-relative moves (CNL `CSI Pn E`, CPL `CSI Pn F`) and ECMA-48 aliases (HPA ``CSI Pn ` ``, HPR `CSI Pn a`, VPR `CSI Pn e`) — D2, D3
 
-#### R2.1: CNL (`CSI Pn E`) moves down `Pn` rows to column 0 and clamps at `rows - 1` without scrolling
-- **Given**: A 20×5 `Terminal` with rows `r0..r4` written, optional DECSTBM `CSI 2;4r` set, and cursor at `(row=1, col=7)`
+#### R2.1: CNL (`CSI Pn E`) moves down `Pn` rows to column 0 and clamps at `scroll_bottom` (inside region) or `rows - 1` without scrolling
+- **Given**: A 20×5 `Terminal` with rows `r0..r4` written (full-screen or with DECSTBM `CSI 2;4r` set) and cursor at `(row=1, col=7)` (plus below-region starting at row 4 on a 6-row grid)
 - **When**: `Terminal::advance` processes `\x1b[E`, `\x1b[0E`, `\x1b[2E`, or `\x1b[99E`
-- **Then**: `Terminal::snapshot().cursor` moves to `(row=2, col=0)` for `\x1b[E` and `\x1b[0E`, `(row=3, col=0)` for `\x1b[2E`, and `(row=4, col=0)` for `\x1b[99E`, while all five rows `r0..r4` remain unshifted and `Terminal::history_len()` stays `0`
+- **Then**: `Terminal::snapshot().cursor` moves to `(row=2, col=0)` for `\x1b[E` and `\x1b[0E`, `(row=3, col=0)` for `\x1b[2E`, and `(row=4, col=0)` full-screen or `(row=3, col=0)` (`scroll_bottom`) under `CSI 2;4r` for `\x1b[99E`, while all five rows `r0..r4` remain unshifted and `Terminal::history_len()` stays `0`
 
-#### R2.2: CPL (`CSI Pn F`) moves up `Pn` rows to column 0 and clamps at row 0 without scrolling
-- **Given**: A 20×5 `Terminal` with rows `r0..r4` written and cursor at `(row=3, col=9)`
+#### R2.2: CPL (`CSI Pn F`) moves up `Pn` rows to column 0 and clamps at `scroll_top` (inside region) or row 0 without scrolling
+- **Given**: A 20×5 `Terminal` with rows `r0..r4` written (full-screen or with DECSTBM `CSI 2;4r` set) and cursor at `(row=3, col=9)` (plus above-region starting at row 1 on a 6-row grid with `CSI 3;5r`)
 - **When**: `Terminal::advance` processes `\x1b[F`, `\x1b[0F`, `\x1b[2F`, or `\x1b[99F`
-- **Then**: `Terminal::snapshot().cursor` moves to `(row=2, col=0)` for `\x1b[F` and `\x1b[0F`, `(row=1, col=0)` for `\x1b[2F`, and `(row=0, col=0)` for `\x1b[99F`, with screen content unchanged
+- **Then**: `Terminal::snapshot().cursor` moves to `(row=2, col=0)` for `\x1b[F` and `\x1b[0F`, `(row=1, col=0)` for `\x1b[2F`, and `(row=0, col=0)` full-screen or `(row=1, col=0)` (`scroll_top`) under `CSI 2;4r` for `\x1b[99F`, with screen content unchanged
 
-#### R2.3: HPA (``CSI Pn ` ``), HPR (`CSI Pn a`), and VPR (`CSI Pn e`) match CHA (`G`), CUF (`C`), and CUD (`B`)
-- **Given**: A 20×5 `Terminal` with cursor at `(row=1, col=4)`
+#### R2.3: HPA (``CSI Pn ` ``), HPR (`CSI Pn a`), and VPR (`CSI Pn e`) match CHA (`G`), CUF (`C`), and CUD (`B`) full-screen, with VPR stopping at `scroll_bottom` inside DECSTBM
+- **Given**: A 20×5 `Terminal` with cursor at `(row=1, col=4)` (and a DECSTBM `CSI 2;4r` case for VPR)
 - **When**: `Terminal::advance` processes ``\x1b[` ``, ``\x1b[0` ``, ``\x1b[12` ``, ``\x1b[99` `` (HPA); `\x1b[a`, `\x1b[0a`, `\x1b[5a`, `\x1b[99a` (HPR); or `\x1b[e`, `\x1b[0e`, `\x1b[2e`, `\x1b[99e` (VPR)
-- **Then**: HPA lands on `(1, 0)`, `(1, 0)`, `(1, 11)`, `(1, 19)`; HPR lands on `(1, 5)`, `(1, 5)`, `(1, 9)`, `(1, 19)`; and VPR lands on `(2, 4)`, `(2, 4)`, `(3, 4)`, `(4, 4)`
+- **Then**: HPA lands on `(1, 0)`, `(1, 0)`, `(1, 11)`, `(1, 19)`; HPR lands on `(1, 5)`, `(1, 5)`, `(1, 9)`, `(1, 19)`; VPR lands on `(2, 4)`, `(2, 4)`, `(3, 4)`, `(4, 4)` full-screen and clamps to `(3, 4)` (`scroll_bottom`) inside `CSI 2;4r`
 
 #### R2.4: CNL, CPL, HPA, HPR, and VPR clear `pending_wrap`
 - **Given**: An 8×3 `Terminal` with `b"abcdefgh"` written so `Terminal::pending_wrap() == true` at `(row=0, col=7)`

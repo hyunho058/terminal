@@ -45,11 +45,12 @@ fn untouched_r0_r4() -> Vec<String> {
     (0..5).map(|i| format!("r{i}")).collect()
 }
 
-/// R2.1: CNL (`CSI Pn E`) moves down `Pn` rows to column 0 and clamps at `rows - 1`
-/// without scrolling, both full-screen and with DECSTBM `CSI 2;4r` set.
+/// R2.1: CNL (`CSI Pn E`) moves down `Pn` rows to column 0 without scrolling,
+/// clamping to `rows - 1` on a full screen and to `scroll_bottom` when starting
+/// inside a DECSTBM region (`CSI 2;4r`).
 #[test]
 fn r2_1_cnl_moves_down_to_col_0_and_clamps_without_scrolling() {
-    let cases: &[(&[u8], (u16, u16), &str)] = &[
+    let full_screen_cases: &[(&[u8], (u16, u16), &str)] = &[
         (b"\x1b[E", (2, 0), "CSI E (omitted Pn -> 1)"),
         (b"\x1b[0E", (2, 0), "CSI 0 E (Pn=0 -> 1)"),
         (b"\x1b[2E", (3, 0), "CSI 2 E"),
@@ -61,52 +62,109 @@ fn r2_1_cnl_moves_down_to_col_0_and_clamps_without_scrolling() {
         ),
     ];
 
-    for with_decstbm in [false, true] {
-        let mode = if with_decstbm {
-            "DECSTBM 2;4"
-        } else {
-            "full-screen"
-        };
+    for &(seq, expected_cursor, label) in full_screen_cases {
+        let mut t = rows_r0_r4();
+        // CUP 1-based row 2, col 8 -> 0-based (row=1, col=7).
+        t.advance(b"\x1b[2;8H");
+        assert_eq!(
+            cursor(&t),
+            (1, 7),
+            "R2.1 (full-screen, {label}): precondition cursor must be at (1, 7)"
+        );
 
-        for &(seq, expected_cursor, label) in cases {
-            let mut t = rows_r0_r4();
-            if with_decstbm {
-                t.advance(b"\x1b[2;4r");
-            }
-            // CUP 1-based row 2, col 8 -> 0-based (row=1, col=7).
-            t.advance(b"\x1b[2;8H");
-            assert_eq!(
-                cursor(&t),
-                (1, 7),
-                "R2.1 ({mode}, {label}): precondition cursor must be at (1, 7)"
-            );
+        t.advance(seq);
 
-            t.advance(seq);
-
-            assert_eq!(
-                cursor(&t),
-                expected_cursor,
-                "R2.1 ({mode}, {label}): cursor position after CNL"
-            );
-            assert_eq!(
-                rows(&t),
-                untouched_r0_r4(),
-                "R2.1 ({mode}, {label}): rows r0..r4 must remain unshifted"
-            );
-            assert_eq!(
-                t.history_len(),
-                0,
-                "R2.1 ({mode}, {label}): CNL must never scroll into history"
-            );
-        }
+        assert_eq!(
+            cursor(&t),
+            expected_cursor,
+            "R2.1 (full-screen, {label}): cursor position after CNL"
+        );
+        assert_eq!(
+            rows(&t),
+            untouched_r0_r4(),
+            "R2.1 (full-screen, {label}): rows r0..r4 must remain unshifted"
+        );
+        assert_eq!(
+            t.history_len(),
+            0,
+            "R2.1 (full-screen, {label}): CNL must never scroll into history"
+        );
     }
+
+    // With DECSTBM `CSI 2;4r` (0-based rows 1..=3) and a status line on row 4,
+    // starting inside the region clamps at scroll_bottom (row 3) so row 4 is
+    // never overwritten.
+    let region_cases: &[(&[u8], (u16, u16), &str)] = &[
+        (b"\x1b[E", (2, 0), "CSI E (omitted Pn -> 1)"),
+        (b"\x1b[0E", (2, 0), "CSI 0 E (Pn=0 -> 1)"),
+        (b"\x1b[2E", (3, 0), "CSI 2 E (lands on scroll_bottom)"),
+        (b"\x1b[99E", (3, 0), "CSI 99 E (clamps to scroll_bottom)"),
+        (
+            b"\x1b[65535E",
+            (3, 0),
+            "CSI 65535 E (clamps to scroll_bottom)",
+        ),
+    ];
+
+    for &(seq, expected_cursor, label) in region_cases {
+        let mut t = rows_r0_r4();
+        t.advance(b"\x1b[2;4r\x1b[2;8H");
+        assert_eq!(
+            cursor(&t),
+            (1, 7),
+            "R2.1 (DECSTBM 2;4, {label}): precondition cursor must be at (1, 7)"
+        );
+
+        t.advance(seq);
+
+        assert_eq!(
+            cursor(&t),
+            expected_cursor,
+            "R2.1 (DECSTBM 2;4, {label}): cursor must stop at scroll_bottom"
+        );
+        assert_eq!(
+            rows(&t),
+            untouched_r0_r4(),
+            "R2.1 (DECSTBM 2;4, {label}): rows r0..r4 must remain unshifted"
+        );
+        assert_eq!(
+            t.history_len(),
+            0,
+            "R2.1 (DECSTBM 2;4, {label}): CNL must never scroll into history"
+        );
+    }
+
+    // Starting ON scroll_bottom (row 3) must not cross into the status line (row 4).
+    let mut t = rows_r0_r4();
+    t.advance(b"\x1b[2;4r\x1b[4;6H\x1b[99EStatus-safe");
+    assert_eq!(
+        row(&t, 4),
+        "r4",
+        "R2.1 (DECSTBM 2;4): status line below region must stay intact"
+    );
+    assert_eq!(
+        row(&t, 3),
+        "Status-safe",
+        "R2.1 (DECSTBM 2;4): text after CNL 99 lands at col 0 of scroll_bottom"
+    );
+
+    // Starting BELOW scroll_bottom (row 4 on a 6-row grid with CSI 2;4r) clamps
+    // to the screen bottom (row 5) rather than jumping back up into the region.
+    let mut t = term(20, 6);
+    t.advance(b"\x1b[2;4r\x1b[5;6H\x1b[E");
+    assert_eq!(
+        cursor(&t),
+        (5, 0),
+        "R2.1 (below DECSTBM 2;4): CNL below scroll_bottom moves down to screen bottom"
+    );
 }
 
-/// R2.2: CPL (`CSI Pn F`) moves up `Pn` rows to column 0 and clamps at row 0
-/// without scrolling.
+/// R2.2: CPL (`CSI Pn F`) moves up `Pn` rows to column 0 without scrolling,
+/// clamping to row 0 on a full screen and to `scroll_top` when starting inside
+/// a DECSTBM region (`CSI 2;4r`).
 #[test]
 fn r2_2_cpl_moves_up_to_col_0_and_clamps_without_scrolling() {
-    let cases: &[(&[u8], (u16, u16), &str)] = &[
+    let full_screen_cases: &[(&[u8], (u16, u16), &str)] = &[
         (b"\x1b[F", (2, 0), "CSI F (omitted Pn -> 1)"),
         (b"\x1b[0F", (2, 0), "CSI 0 F (Pn=0 -> 1)"),
         (b"\x1b[2F", (1, 0), "CSI 2 F"),
@@ -118,45 +176,96 @@ fn r2_2_cpl_moves_up_to_col_0_and_clamps_without_scrolling() {
         ),
     ];
 
-    for with_decstbm in [false, true] {
-        let mode = if with_decstbm {
-            "DECSTBM 2;4"
-        } else {
-            "full-screen"
-        };
+    for &(seq, expected_cursor, label) in full_screen_cases {
+        let mut t = rows_r0_r4();
+        // CUP 1-based row 4, col 10 -> 0-based (row=3, col=9).
+        t.advance(b"\x1b[4;10H");
+        assert_eq!(
+            cursor(&t),
+            (3, 9),
+            "R2.2 (full-screen, {label}): precondition cursor must be at (3, 9)"
+        );
 
-        for &(seq, expected_cursor, label) in cases {
-            let mut t = rows_r0_r4();
-            if with_decstbm {
-                t.advance(b"\x1b[2;4r");
-            }
-            // CUP 1-based row 4, col 10 -> 0-based (row=3, col=9).
-            t.advance(b"\x1b[4;10H");
-            assert_eq!(
-                cursor(&t),
-                (3, 9),
-                "R2.2 ({mode}, {label}): precondition cursor must be at (3, 9)"
-            );
+        t.advance(seq);
 
-            t.advance(seq);
-
-            assert_eq!(
-                cursor(&t),
-                expected_cursor,
-                "R2.2 ({mode}, {label}): cursor position after CPL"
-            );
-            assert_eq!(
-                rows(&t),
-                untouched_r0_r4(),
-                "R2.2 ({mode}, {label}): screen content must remain unchanged"
-            );
-            assert_eq!(
-                t.history_len(),
-                0,
-                "R2.2 ({mode}, {label}): CPL must never scroll into history"
-            );
-        }
+        assert_eq!(
+            cursor(&t),
+            expected_cursor,
+            "R2.2 (full-screen, {label}): cursor position after CPL"
+        );
+        assert_eq!(
+            rows(&t),
+            untouched_r0_r4(),
+            "R2.2 (full-screen, {label}): screen content must remain unchanged"
+        );
+        assert_eq!(
+            t.history_len(),
+            0,
+            "R2.2 (full-screen, {label}): CPL must never scroll into history"
+        );
     }
+
+    // With DECSTBM `CSI 2;4r` (0-based rows 1..=3) and a header on row 0,
+    // starting inside the region clamps at scroll_top (row 1).
+    let region_cases: &[(&[u8], (u16, u16), &str)] = &[
+        (b"\x1b[F", (2, 0), "CSI F (omitted Pn -> 1)"),
+        (b"\x1b[0F", (2, 0), "CSI 0 F (Pn=0 -> 1)"),
+        (b"\x1b[2F", (1, 0), "CSI 2 F (lands on scroll_top)"),
+        (b"\x1b[99F", (1, 0), "CSI 99 F (clamps to scroll_top)"),
+        (b"\x1b[65535F", (1, 0), "CSI 65535 F (clamps to scroll_top)"),
+    ];
+
+    for &(seq, expected_cursor, label) in region_cases {
+        let mut t = rows_r0_r4();
+        t.advance(b"\x1b[2;4r\x1b[4;10H");
+        assert_eq!(
+            cursor(&t),
+            (3, 9),
+            "R2.2 (DECSTBM 2;4, {label}): precondition cursor must be at (3, 9)"
+        );
+
+        t.advance(seq);
+
+        assert_eq!(
+            cursor(&t),
+            expected_cursor,
+            "R2.2 (DECSTBM 2;4, {label}): cursor must stop at scroll_top"
+        );
+        assert_eq!(
+            rows(&t),
+            untouched_r0_r4(),
+            "R2.2 (DECSTBM 2;4, {label}): screen content must remain unchanged"
+        );
+        assert_eq!(
+            t.history_len(),
+            0,
+            "R2.2 (DECSTBM 2;4, {label}): CPL must never scroll into history"
+        );
+    }
+
+    // Starting ON scroll_top (row 1) must not cross into the header (row 0).
+    let mut t = rows_r0_r4();
+    t.advance(b"\x1b[2;4r\x1b[2;6H\x1b[99FHeader-safe");
+    assert_eq!(
+        row(&t, 0),
+        "r0",
+        "R2.2 (DECSTBM 2;4): header above region must stay intact"
+    );
+    assert_eq!(
+        row(&t, 1),
+        "Header-safe",
+        "R2.2 (DECSTBM 2;4): text after CPL 99 lands at col 0 of scroll_top"
+    );
+
+    // Starting ABOVE scroll_top (row 1 on a 6-row grid with CSI 3;5r) moves to row 0
+    // rather than jumping down to scroll_top.
+    let mut t = term(20, 6);
+    t.advance(b"\x1b[3;5r\x1b[2;6H\x1b[F");
+    assert_eq!(
+        cursor(&t),
+        (0, 0),
+        "R2.2 (above DECSTBM 3;5): CPL above scroll_top moves up to row 0"
+    );
 }
 
 /// R2.3: HPA (``CSI Pn ` ``), HPR (`CSI Pn a`), and VPR (`CSI Pn e`) match
@@ -278,6 +387,31 @@ fn r2_3_hpa_hpr_vpr_match_cha_cuf_cud() {
             case.label
         );
     }
+
+    // VPR (`CSI Pn e`) inside a DECSTBM scroll region stops at scroll_bottom
+    // (preserving column and protecting rows below the region).
+    let mut t = rows_r0_r4();
+    t.advance(b"\x1b[2;4r\x1b[2;5H\x1b[99e");
+    assert_eq!(
+        cursor(&t),
+        (3, 4),
+        "R2.3 (DECSTBM 2;4): VPR 99 inside region must stop at scroll_bottom preserving col"
+    );
+    t.advance(b"\x1b[e");
+    assert_eq!(
+        cursor(&t),
+        (3, 4),
+        "R2.3 (DECSTBM 2;4): VPR starting on scroll_bottom must not leave region"
+    );
+
+    // VPR starting below scroll_bottom clamps to screen bottom rather than jumping up.
+    let mut t = term(20, 6);
+    t.advance(b"\x1b[2;4r\x1b[5;5H\x1b[e");
+    assert_eq!(
+        cursor(&t),
+        (5, 4),
+        "R2.3 (below DECSTBM 2;4): VPR below scroll_bottom moves down to screen bottom"
+    );
 }
 
 /// R2.4: CNL, CPL, HPA, HPR, and VPR clear `pending_wrap`, so a subsequent

@@ -278,8 +278,8 @@ impl Perform for Performer<'_> {
         }
     }
 
-    /// Bare ESC sequences (no CSI/OSC introducer). Three are implemented: IND
-    /// (`ESC D`), RI (`ESC M`), and RIS (`ESC c`).
+    /// Bare ESC sequences (no CSI/OSC introducer). Implemented: IND (`ESC D`),
+    /// NEL (`ESC E`), RI (`ESC M`), DECSC/DECRC (`ESC 7`/`ESC 8`), and RIS (`ESC c`).
     ///
     /// RIS is handled only far enough to undo DECCKM (arrow-key-input D9), to drop
     /// the scroll region (vt-tui-completeness D5), and to close an open synchronized
@@ -513,8 +513,7 @@ impl Perform for Performer<'_> {
                 let cur = self.grid.cursor();
                 self.grid.move_to(cur.col, cur.row.saturating_sub(n));
             }
-            // CUD / VPR — cursor down / vertical position relative.
-            'B' | 'e' => {
+            'B' => {
                 let n = first.unwrap_or(1).max(1);
                 let cur = self.grid.cursor();
                 self.grid.move_to(cur.col, cur.row.saturating_add(n));
@@ -530,17 +529,10 @@ impl Perform for Performer<'_> {
                 let cur = self.grid.cursor();
                 self.grid.move_to(cur.col.saturating_sub(n), cur.row);
             }
-            // CNL / CPL — cursor next / preceding line (col 0, clamp without scroll).
-            'E' => {
-                let n = first.unwrap_or(1).max(1);
-                let cur = self.grid.cursor();
-                self.grid.move_to(0, cur.row.saturating_add(n));
-            }
-            'F' => {
-                let n = first.unwrap_or(1).max(1);
-                let cur = self.grid.cursor();
-                self.grid.move_to(0, cur.row.saturating_sub(n));
-            }
+            // CNL / CPL — cursor next / preceding line (col 0, clamp to scroll
+            // region margins without scrolling).
+            'E' => self.grid.cursor_down_clamped(first.unwrap_or(1), true),
+            'F' => self.grid.cursor_prev_line(first.unwrap_or(1)),
             // CHA / HPA / VPA — absolute column / row (1-based → 0-based).
             'G' | '`' => {
                 let col = first.unwrap_or(1).max(1).saturating_sub(1);
@@ -557,6 +549,9 @@ impl Perform for Performer<'_> {
                 let cur = self.grid.cursor();
                 self.grid.move_to(cur.col, row);
             }
+            // VPR — vertical position relative (col unchanged, clamp to scroll
+            // region bottom without scrolling).
+            'e' => self.grid.cursor_down_clamped(first.unwrap_or(1), false),
             // ED — erase display. 0/none = cursor→end (what a shell sends to redraw
             // its prompt — must NOT wipe scrollback), 1 = start→cursor, 2/3 = all.
             'J' => match first {

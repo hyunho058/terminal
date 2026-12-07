@@ -55,3 +55,8 @@ Results (exit code 0):
 - **Missed (survivors)**: **0**
 - **Unviable**: 0
 - **Timeout**: 0
+
+## 5. PR #74 review follow-up (CNL / CPL / VPR scroll-region clamping)
+- Updated `CNL` (`CSI Pn E`), `CPL` (`CSI Pn F`), and `VPR` (`CSI Pn e`) to clamp to `scroll_bottom` / `scroll_top` when starting inside/at-or-before the margin (`Grid::cursor_down_clamped`, `Grid::cursor_prev_line`), leaving pre-existing `CUU`/`CUD` (`A`/`B`) untouched.
+- Updated `crates/term-core/tests/tt2_csi_line_moves_aliases_tests.rs` and added `Grid` unit coverage for region boundaries.
+- Re-verified `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo fmt --check`, and `cargo mutants --in-diff` on `crates/term-core/src/{grid.rs,parser.rs}`: **35/35 caught, 0 missed (survivors)**.

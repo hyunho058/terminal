@@ -698,6 +698,32 @@ impl Grid {
         self.line_feed();
     }
 
+    /// Move down `n` rows (with `0` treated as `1`) without scrolling, clamping
+    /// to `scroll_bottom` when starting at or above the bottom margin and to
+    /// `rows - 1` when starting below it (xterm `CNL` / `VPR` semantics). Sets
+    /// column to 0 when `reset_col` is true (`CNL`) or preserves it (`VPR`).
+    /// Routes through [`move_to`](Grid::move_to) to clear `pending_wrap`.
+    pub fn cursor_down_clamped(&mut self, n: u16, reset_col: bool) {
+        let mut row = self.cursor.row.saturating_add(n.max(1));
+        if self.cursor.row <= self.scroll_bottom {
+            row = row.min(self.scroll_bottom);
+        }
+        let col = if reset_col { 0 } else { self.cursor.col };
+        self.move_to(col, row);
+    }
+
+    /// CPL (`CSI Pn F`) — move up `n` rows (with `0` treated as `1`) to column 0
+    /// without scrolling, clamping to `scroll_top` when starting at or below the
+    /// top margin and to `0` when starting above it (xterm `CPL` semantics).
+    /// Routes through [`move_to`](Grid::move_to) to clear `pending_wrap`.
+    pub fn cursor_prev_line(&mut self, n: u16) {
+        let mut row = self.cursor.row.saturating_sub(n.max(1));
+        if self.cursor.row >= self.scroll_top {
+            row = row.max(self.scroll_top);
+        }
+        self.move_to(0, row);
+    }
+
     /// Move the cursor to an absolute (1-based in VT terms) position, clamped.
     ///
     /// **Every cursor repositioning must route through here**, because this is the
@@ -1992,5 +2018,40 @@ mod tests {
         g.next_line();
         assert!(!g.pending_wrap());
         assert_eq!(g.cursor(), Cursor { col: 0, row: 1 });
+    }
+
+    #[test]
+    fn cursor_down_clamped_and_prev_line_respect_scroll_region_and_normalize_zero() {
+        let mut g = grid(10, 6);
+        g.set_scroll_region(2, 4); // 0-based inclusive rows 2..=4
+
+        // Inside region: clamp at scroll_bottom (4) / scroll_top (2), 0 -> 1.
+        g.move_to(5, 2);
+        g.cursor_down_clamped(0, false);
+        assert_eq!(g.cursor(), Cursor { col: 5, row: 3 });
+        g.cursor_down_clamped(99, true);
+        assert_eq!(g.cursor(), Cursor { col: 0, row: 4 });
+        // Starting ON scroll_bottom: must not leave region.
+        g.cursor_down_clamped(1, false);
+        assert_eq!(g.cursor(), Cursor { col: 0, row: 4 });
+
+        g.move_to(5, 4);
+        g.cursor_prev_line(0);
+        assert_eq!(g.cursor(), Cursor { col: 0, row: 3 });
+        g.cursor_prev_line(99);
+        assert_eq!(g.cursor(), Cursor { col: 0, row: 2 });
+        // Starting ON scroll_top: must not leave region.
+        g.cursor_prev_line(1);
+        assert_eq!(g.cursor(), Cursor { col: 0, row: 2 });
+
+        // Above scroll_top: CPL can move to row 0 (does not jump down to scroll_top).
+        g.move_to(4, 1);
+        g.cursor_prev_line(1);
+        assert_eq!(g.cursor(), Cursor { col: 0, row: 0 });
+
+        // Below scroll_bottom: CNL/VPR clamps at rows - 1 (does not jump up to scroll_bottom).
+        g.move_to(4, 5);
+        g.cursor_down_clamped(1, false);
+        assert_eq!(g.cursor(), Cursor { col: 4, row: 5 });
     }
 }
