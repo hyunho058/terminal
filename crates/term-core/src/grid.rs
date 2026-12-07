@@ -317,6 +317,10 @@ pub struct Grid {
     /// the session. An empty title is a valid value (it clears the manual label back to
     /// the auto/cwd label). Absent from `GridSnapshot` — the renderer never reads it.
     osc_title: Option<String>,
+    /// Most-recent graphic character written by [`print`](Grid::print), replayed by
+    /// REP (`CSI Pn b`). Cleared on [`clear`](Grid::clear) and RIS (`ESC c`). Absent
+    /// from `GridSnapshot` — rendering never reads it.
+    last_printed: Option<char>,
 }
 
 /// Which mouse events the application has asked to receive (`?9`, `?1000`,
@@ -416,6 +420,7 @@ impl Grid {
             command_end: None,
             command_running: false,
             osc_title: None,
+            last_printed: None,
         }
     }
 
@@ -576,6 +581,7 @@ impl Grid {
             attrs: self.pen_attrs,
         };
         self.cells[idx] = cell;
+        self.last_printed = Some(ch);
         // Trailing spacer for a double-width char (guarded against a <2-col grid).
         if w == 2 && self.cursor.col + 1 < self.cols {
             let idx2 = self.index(self.cursor.col + 1, self.cursor.row);
@@ -641,11 +647,113 @@ impl Grid {
         self.pending_wrap = false;
     }
 
-    /// Advance to the next multiple-of-8 tab stop.
+    /// Advance to the next multiple-of-8 tab stop (C0 HT, `\t`).
     pub fn tab(&mut self) {
-        let next = (self.cursor.col / 8 + 1) * 8;
-        self.cursor.col = next.min(self.cols - 1);
-        self.pending_wrap = false;
+        self.tab_forward(1);
+    }
+
+    /// CHT (`CSI Pn I`) — advance `n` (with `0` treated as `1`) multiple-of-8 tab
+    /// stops on the current row, clamped at the right margin, clearing `pending_wrap`.
+    pub fn tab_forward(&mut self, n: u16) {
+        let next = (self.cursor.col / 8)
+            .saturating_add(n.max(1))
+            .saturating_mul(8);
+        self.move_to(next, self.cursor.row);
+    }
+
+    /// CBT (`CSI Pn Z`) — move backward `n` (with `0` treated as `1`) multiple-of-8
+    /// tab stops on the current row, clamped at column 0, clearing `pending_wrap`.
+    pub fn tab_backward(&mut self, n: u16) {
+        let target = self
+            .cursor
+            .col
+            .checked_sub(1)
+            .map_or(0, |prev| (prev / 8).saturating_sub(n.max(1) - 1) * 8);
+        self.move_to(target, self.cursor.row);
+    }
+
+    /// REP (`CSI Pn b`) — repeat the preceding graphic character `n` times (with
+    /// `0` treated as `1`). No-op if no graphic character has been printed since
+    /// creation or the last RIS. Routes through [`print`](Grid::print), so active
+    /// SGR pen, autowrap, deferred wrap, and double-width handling all apply.
+    ///
+    /// The count is bounded by [`rep_count`](Grid::rep_count), so one 9-byte
+    /// `CSI 65535 b` cannot hold the UI thread (C6) for 65535 prints.
+    pub fn repeat_char(&mut self, n: u16) {
+        let Some(ch) = self.last_printed else {
+            return;
+        };
+        for _ in 0..self.rep_count(ch, n) {
+            self.print(ch);
+        }
+    }
+
+    /// How many prints REP actually performs: `n.max(1)`, cut down to at most
+    /// two screenfuls plus one row's remainder, **without changing the result
+    /// on screen**.
+    ///
+    /// Repeating one character settles into a cycle. After `2 * rows * cols`
+    /// prints, the cursor has reached the bottom of the region it is wrapping in
+    /// (at most `rows` rows away) and then refilled every row of that region (at
+    /// most `rows` more). From there, each further row's worth of prints
+    /// (`per_row`, the glyphs one row holds) scrolls once and leaves the visible
+    /// cells, cursor and `pending_wrap` exactly as they were. Skipping whole
+    /// cycles is therefore invisible on screen. What it drops is only the
+    /// scrollback those cycles would have pushed: rows made of nothing but `ch`.
+    ///
+    /// With autowrap off the cursor parks at the margin and every print rewrites
+    /// the same cell, a cycle of length 1, which divides `per_row`.
+    fn rep_count(&self, ch: char, n: u16) -> u32 {
+        let n = u32::from(n.max(1));
+        let cols = u32::from(self.cols);
+        let settle = 2 * u32::from(self.rows) * cols;
+        if n <= settle {
+            return n;
+        }
+        // `repeat_char` only replays a char `print` accepted, so its width is
+        // 1 or 2 and never more than `cols`; `max(1)` keeps the modulus nonzero.
+        let width = ch.width().map_or(1, |w| w.max(1)) as u32;
+        let per_row = (cols / width).max(1);
+        settle + (n - settle) % per_row
+    }
+
+    /// Forget the last printed character (RIS `ESC c` path).
+    pub fn clear_last_printed(&mut self) {
+        self.last_printed = None;
+    }
+
+    /// NEL (`ESC E`) — move to column 0 of the next line, scrolling the active
+    /// scroll region with BCE if already on `scroll_bottom`, and clearing
+    /// `pending_wrap`.
+    pub fn next_line(&mut self) {
+        self.carriage_return();
+        self.line_feed();
+    }
+
+    /// Move down `n` rows (with `0` treated as `1`) without scrolling, clamping
+    /// to `scroll_bottom` when starting at or above the bottom margin and to
+    /// `rows - 1` when starting below it (xterm `CNL` / `VPR` semantics). Sets
+    /// column to 0 when `reset_col` is true (`CNL`) or preserves it (`VPR`).
+    /// Routes through [`move_to`](Grid::move_to) to clear `pending_wrap`.
+    pub fn cursor_down_clamped(&mut self, n: u16, reset_col: bool) {
+        let mut row = self.cursor.row.saturating_add(n.max(1));
+        if self.cursor.row <= self.scroll_bottom {
+            row = row.min(self.scroll_bottom);
+        }
+        let col = if reset_col { 0 } else { self.cursor.col };
+        self.move_to(col, row);
+    }
+
+    /// CPL (`CSI Pn F`) — move up `n` rows (with `0` treated as `1`) to column 0
+    /// without scrolling, clamping to `scroll_top` when starting at or below the
+    /// top margin and to `0` when starting above it (xterm `CPL` semantics).
+    /// Routes through [`move_to`](Grid::move_to) to clear `pending_wrap`.
+    pub fn cursor_prev_line(&mut self, n: u16) {
+        let mut row = self.cursor.row.saturating_sub(n.max(1));
+        if self.cursor.row >= self.scroll_top {
+            row = row.max(self.scroll_top);
+        }
+        self.move_to(0, row);
     }
 
     /// Move the cursor to an absolute (1-based in VT terms) position, clamped.
@@ -1470,6 +1578,8 @@ impl Grid {
             *cell = Cell::blank(self.default_fg, self.default_bg);
         }
         self.images.clear();
+        // `last_printed` survives: xterm keeps REP's source across ED, so
+        // `x CSI 2J CSI 5b` draws five `x`. Only RIS forgets it.
         // Home through `move_to` so the deferred wrap is cleared too — `CSI 2J`
         // homes the cursor, and an armed `pending_wrap` surviving that made the
         // next character land one row low.
@@ -1890,5 +2000,170 @@ mod tests {
             "한글",
             "no spacer/NUL in copied text"
         );
+    }
+
+    #[test]
+    fn tab_forward_and_backward_normalize_zero_and_handle_narrow_grid() {
+        let mut g = grid(40, 5);
+        g.move_to(13, 2);
+        g.tab_backward(0);
+        assert_eq!(g.cursor(), Cursor { col: 8, row: 2 });
+        g.tab_forward(0);
+        assert_eq!(g.cursor(), Cursor { col: 16, row: 2 });
+        g.tab_forward(u16::MAX);
+        assert_eq!(g.cursor(), Cursor { col: 39, row: 2 });
+        g.move_to(0, 2);
+        g.tab_backward(1);
+        assert_eq!(g.cursor(), Cursor { col: 0, row: 2 });
+
+        let mut tiny = grid(1, 2);
+        tiny.tab_forward(1);
+        assert_eq!(tiny.cursor(), Cursor { col: 0, row: 0 });
+        tiny.tab_backward(1);
+        assert_eq!(tiny.cursor(), Cursor { col: 0, row: 0 });
+    }
+
+    #[test]
+    fn repeat_char_normalizes_zero_and_clears_on_clear_last_printed() {
+        let mut g = grid(20, 3);
+        g.repeat_char(3);
+        assert_eq!(g.cursor(), Cursor { col: 0, row: 0 });
+        assert_eq!(row_text(&g, 0), "");
+
+        g.print('q');
+        g.repeat_char(0);
+        assert_eq!(row_text(&g, 0), "qq");
+        assert_eq!(g.cursor(), Cursor { col: 2, row: 0 });
+
+        g.clear_last_printed();
+        g.repeat_char(4);
+        assert_eq!(row_text(&g, 0), "qq");
+        assert_eq!(g.cursor(), Cursor { col: 2, row: 0 });
+    }
+
+    #[test]
+    fn rep_count_is_exact_up_to_two_screens_then_keeps_the_row_remainder() {
+        let g = grid(7, 3); // settle = 2 * 3 * 7 = 42
+        assert_eq!(g.rep_count('x', 0), 1);
+        assert_eq!(g.rep_count('x', 42), 42);
+        assert_eq!(g.rep_count('x', 43), 43);
+        assert_eq!(
+            g.rep_count('x', 49),
+            42,
+            "a whole row past settle is skipped"
+        );
+        // (65535 - 42) % 7 == 1
+        assert_eq!(g.rep_count('x', 65535), 43);
+        // A wide glyph fits 3 to a 7-column row: (65534 - 42) % 3 == 2.
+        assert_eq!(g.rep_count('한', 45), 42);
+        assert_eq!(g.rep_count('한', 65534), 44);
+    }
+
+    /// The REP cap must be invisible: for every count, the capped `repeat_char`
+    /// leaves the same cells, cursor and deferred wrap as printing the char that
+    /// many times, while pushing far less scrollback.
+    #[test]
+    fn capped_rep_leaves_the_screen_exactly_as_uncapped_printing_does() {
+        type Setup = fn(&mut Grid);
+        let setups: [(&str, Setup); 5] = [
+            ("home", |_| {}),
+            ("mid-row", |g| g.move_to(3, 1)),
+            ("inside region", |g| {
+                g.set_scroll_region(1, 2);
+                g.move_to(2, 2);
+            }),
+            ("below region", |g| {
+                g.set_scroll_region(0, 1);
+                g.move_to(1, 3);
+            }),
+            ("autowrap off", |g| {
+                g.set_autowrap(false);
+                g.move_to(4, 2);
+            }),
+        ];
+        for (cols, rows) in [(7u16, 4u16), (8, 4), (1, 3)] {
+            for ch in ['x', '한'] {
+                for (label, setup) in setups {
+                    let settle = 2 * u32::from(rows) * u32::from(cols);
+                    for n in (settle - 3..settle + 2 * u32::from(cols) + 3).chain([65535]) {
+                        let n = u16::try_from(n).unwrap();
+                        let mut capped = grid(cols, rows);
+                        setup(&mut capped);
+                        capped.print(ch);
+                        let mut uncapped = capped.clone();
+                        capped.repeat_char(n);
+                        for _ in 0..n.max(1) {
+                            uncapped.print(ch);
+                        }
+                        let ctx = format!("{cols}x{rows} {ch:?} {label} n={n}");
+                        assert_eq!(capped.cells, uncapped.cells, "cells: {ctx}");
+                        assert_eq!(capped.cursor(), uncapped.cursor(), "cursor: {ctx}");
+                        assert_eq!(
+                            capped.pending_wrap(),
+                            uncapped.pending_wrap(),
+                            "pending_wrap: {ctx}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // …and the cap does cut: 65535 prints on 7x4 scroll ~9300 rows away.
+        let mut capped = grid(7, 4);
+        capped.print('x');
+        let mut uncapped = capped.clone();
+        capped.repeat_char(65535);
+        for _ in 0..65535 {
+            uncapped.print('x');
+        }
+        assert!(capped.history_len() < 16, "{}", capped.history_len());
+        assert!(uncapped.history_len() > 1000, "{}", uncapped.history_len());
+    }
+
+    #[test]
+    fn next_line_resets_col_and_clears_pending_wrap() {
+        let mut g = grid(4, 3);
+        for ch in "abcd".chars() {
+            g.print(ch);
+        }
+        assert!(g.pending_wrap());
+        g.next_line();
+        assert!(!g.pending_wrap());
+        assert_eq!(g.cursor(), Cursor { col: 0, row: 1 });
+    }
+
+    #[test]
+    fn cursor_down_clamped_and_prev_line_respect_scroll_region_and_normalize_zero() {
+        let mut g = grid(10, 6);
+        g.set_scroll_region(2, 4); // 0-based inclusive rows 2..=4
+
+        // Inside region: clamp at scroll_bottom (4) / scroll_top (2), 0 -> 1.
+        g.move_to(5, 2);
+        g.cursor_down_clamped(0, false);
+        assert_eq!(g.cursor(), Cursor { col: 5, row: 3 });
+        g.cursor_down_clamped(99, true);
+        assert_eq!(g.cursor(), Cursor { col: 0, row: 4 });
+        // Starting ON scroll_bottom: must not leave region.
+        g.cursor_down_clamped(1, false);
+        assert_eq!(g.cursor(), Cursor { col: 0, row: 4 });
+
+        g.move_to(5, 4);
+        g.cursor_prev_line(0);
+        assert_eq!(g.cursor(), Cursor { col: 0, row: 3 });
+        g.cursor_prev_line(99);
+        assert_eq!(g.cursor(), Cursor { col: 0, row: 2 });
+        // Starting ON scroll_top: must not leave region.
+        g.cursor_prev_line(1);
+        assert_eq!(g.cursor(), Cursor { col: 0, row: 2 });
+
+        // Above scroll_top: CPL can move to row 0 (does not jump down to scroll_top).
+        g.move_to(4, 1);
+        g.cursor_prev_line(1);
+        assert_eq!(g.cursor(), Cursor { col: 0, row: 0 });
+
+        // Below scroll_bottom: CNL/VPR clamps at rows - 1 (does not jump up to scroll_bottom).
+        g.move_to(4, 5);
+        g.cursor_down_clamped(1, false);
+        assert_eq!(g.cursor(), Cursor { col: 4, row: 5 });
     }
 }
