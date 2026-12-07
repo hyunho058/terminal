@@ -103,17 +103,25 @@ fn r3_1_rep_repeats_last_char_with_active_sgr_pen() {
         .contains(CellAttrs::BOLD));
 }
 
-/// R3.2: REP is a no-op before any graphic print and after `CSI 2 J` or `ESC c` (RIS).
+/// R3.2: REP is a no-op before any graphic print and after `ESC c` (RIS), but an
+/// erase display (`CSI 2 J` / `CSI 3 J`) keeps the character to repeat, as xterm does.
 #[test]
-fn r3_2_rep_is_noop_before_print_and_after_clear_or_ris() {
+fn r3_2_rep_is_noop_before_print_and_after_ris_but_survives_erase_display() {
     // Fresh terminal before any graphic print.
     let mut fresh = term(20, 3);
     assert_rep_noop_at_cursor(&mut fresh, "fresh terminal");
 
-    // After printing 'x' and clearing display with CSI 2 J.
-    let mut after_ed2 = term(20, 3);
-    after_ed2.advance(b"x\x1b[2J");
-    assert_rep_noop_at_cursor(&mut after_ed2, "after CSI 2 J");
+    // After printing 'x' and clearing display with CSI 2 J / CSI 3 J, REP still
+    // repeats 'x' from the homed cursor.
+    for ed in [&b"\x1b[2J"[..], &b"\x1b[3J"[..]] {
+        let mut after_ed = term(20, 3);
+        after_ed.advance(b"x");
+        after_ed.advance(ed);
+        after_ed.advance(b"\x1b[5b");
+        let snap = after_ed.snapshot();
+        assert_eq!(row_text(&snap, 0), "xxxxx", "after {ed:?}");
+        assert_eq!(snap.cursor, Cursor { col: 5, row: 0 }, "after {ed:?}");
+    }
 
     // After printing 'x' and resetting with ESC c (RIS).
     let mut after_ris = term(20, 3);

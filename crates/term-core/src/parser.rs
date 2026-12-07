@@ -285,7 +285,9 @@ impl Perform for Performer<'_> {
     /// the scroll region (vt-tui-completeness D5), and to close an open synchronized
     /// update (selection-scroll-anchor D5) — that is the recovery path
     /// D3 relies on, since nothing else clears those once a TUI dies without
-    /// sending `?1l` and `reset`/`tput reset` sends RIS.
+    /// sending `?1l` and `reset`/`tput reset` sends RIS. It also forgets REP's
+    /// last printed character (csi-cbt-cht D4), the only reset that does: an
+    /// erase display keeps it, as in xterm.
     ///
     /// It is deliberately **not** a full RIS. `Grid::clear()` also drops every
     /// inline image placement, and `alt_screen` here is a history-preserving

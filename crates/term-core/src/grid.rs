@@ -674,15 +674,47 @@ impl Grid {
 
     /// REP (`CSI Pn b`) — repeat the preceding graphic character `n` times (with
     /// `0` treated as `1`). No-op if no graphic character has been printed since
-    /// creation or the last `clear`/RIS. Routes through [`print`](Grid::print), so
-    /// active SGR pen, autowrap, deferred wrap, and double-width handling all apply.
+    /// creation or the last RIS. Routes through [`print`](Grid::print), so active
+    /// SGR pen, autowrap, deferred wrap, and double-width handling all apply.
+    ///
+    /// The count is bounded by [`rep_count`](Grid::rep_count), so one 9-byte
+    /// `CSI 65535 b` cannot hold the UI thread (C6) for 65535 prints.
     pub fn repeat_char(&mut self, n: u16) {
         let Some(ch) = self.last_printed else {
             return;
         };
-        for _ in 0..n.max(1) {
+        for _ in 0..self.rep_count(ch, n) {
             self.print(ch);
         }
+    }
+
+    /// How many prints REP actually performs: `n.max(1)`, cut down to at most
+    /// two screenfuls plus one row's remainder, **without changing the result
+    /// on screen**.
+    ///
+    /// Repeating one character settles into a cycle. After `2 * rows * cols`
+    /// prints, the cursor has reached the bottom of the region it is wrapping in
+    /// (at most `rows` rows away) and then refilled every row of that region (at
+    /// most `rows` more). From there, each further row's worth of prints
+    /// (`per_row`, the glyphs one row holds) scrolls once and leaves the visible
+    /// cells, cursor and `pending_wrap` exactly as they were. Skipping whole
+    /// cycles is therefore invisible on screen. What it drops is only the
+    /// scrollback those cycles would have pushed: rows made of nothing but `ch`.
+    ///
+    /// With autowrap off the cursor parks at the margin and every print rewrites
+    /// the same cell, a cycle of length 1, which divides `per_row`.
+    fn rep_count(&self, ch: char, n: u16) -> u32 {
+        let n = u32::from(n.max(1));
+        let cols = u32::from(self.cols);
+        let settle = 2 * u32::from(self.rows) * cols;
+        if n <= settle {
+            return n;
+        }
+        // `repeat_char` only replays a char `print` accepted, so its width is
+        // 1 or 2 and never more than `cols`; `max(1)` keeps the modulus nonzero.
+        let width = ch.width().map_or(1, |w| w.max(1)) as u32;
+        let per_row = (cols / width).max(1);
+        settle + (n - settle) % per_row
     }
 
     /// Forget the last printed character (RIS `ESC c` path).
@@ -1546,7 +1578,8 @@ impl Grid {
             *cell = Cell::blank(self.default_fg, self.default_bg);
         }
         self.images.clear();
-        self.last_printed = None;
+        // `last_printed` survives: xterm keeps REP's source across ED, so
+        // `x CSI 2J CSI 5b` draws five `x`. Only RIS forgets it.
         // Home through `move_to` so the deferred wrap is cleared too — `CSI 2J`
         // homes the cursor, and an armed `pending_wrap` surviving that made the
         // next character land one row low.
@@ -2006,6 +2039,85 @@ mod tests {
         g.repeat_char(4);
         assert_eq!(row_text(&g, 0), "qq");
         assert_eq!(g.cursor(), Cursor { col: 2, row: 0 });
+    }
+
+    #[test]
+    fn rep_count_is_exact_up_to_two_screens_then_keeps_the_row_remainder() {
+        let g = grid(7, 3); // settle = 2 * 3 * 7 = 42
+        assert_eq!(g.rep_count('x', 0), 1);
+        assert_eq!(g.rep_count('x', 42), 42);
+        assert_eq!(g.rep_count('x', 43), 43);
+        assert_eq!(
+            g.rep_count('x', 49),
+            42,
+            "a whole row past settle is skipped"
+        );
+        // (65535 - 42) % 7 == 1
+        assert_eq!(g.rep_count('x', 65535), 43);
+        // A wide glyph fits 3 to a 7-column row: (65534 - 42) % 3 == 2.
+        assert_eq!(g.rep_count('한', 45), 42);
+        assert_eq!(g.rep_count('한', 65534), 44);
+    }
+
+    /// The REP cap must be invisible: for every count, the capped `repeat_char`
+    /// leaves the same cells, cursor and deferred wrap as printing the char that
+    /// many times, while pushing far less scrollback.
+    #[test]
+    fn capped_rep_leaves_the_screen_exactly_as_uncapped_printing_does() {
+        type Setup = fn(&mut Grid);
+        let setups: [(&str, Setup); 5] = [
+            ("home", |_| {}),
+            ("mid-row", |g| g.move_to(3, 1)),
+            ("inside region", |g| {
+                g.set_scroll_region(1, 2);
+                g.move_to(2, 2);
+            }),
+            ("below region", |g| {
+                g.set_scroll_region(0, 1);
+                g.move_to(1, 3);
+            }),
+            ("autowrap off", |g| {
+                g.set_autowrap(false);
+                g.move_to(4, 2);
+            }),
+        ];
+        for (cols, rows) in [(7u16, 4u16), (8, 4), (1, 3)] {
+            for ch in ['x', '한'] {
+                for (label, setup) in setups {
+                    let settle = 2 * u32::from(rows) * u32::from(cols);
+                    for n in (settle - 3..settle + 2 * u32::from(cols) + 3).chain([65535]) {
+                        let n = u16::try_from(n).unwrap();
+                        let mut capped = grid(cols, rows);
+                        setup(&mut capped);
+                        capped.print(ch);
+                        let mut uncapped = capped.clone();
+                        capped.repeat_char(n);
+                        for _ in 0..n.max(1) {
+                            uncapped.print(ch);
+                        }
+                        let ctx = format!("{cols}x{rows} {ch:?} {label} n={n}");
+                        assert_eq!(capped.cells, uncapped.cells, "cells: {ctx}");
+                        assert_eq!(capped.cursor(), uncapped.cursor(), "cursor: {ctx}");
+                        assert_eq!(
+                            capped.pending_wrap(),
+                            uncapped.pending_wrap(),
+                            "pending_wrap: {ctx}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // …and the cap does cut: 65535 prints on 7x4 scroll ~9300 rows away.
+        let mut capped = grid(7, 4);
+        capped.print('x');
+        let mut uncapped = capped.clone();
+        capped.repeat_char(65535);
+        for _ in 0..65535 {
+            uncapped.print('x');
+        }
+        assert!(capped.history_len() < 16, "{}", capped.history_len());
+        assert!(uncapped.history_len() > 1000, "{}", uncapped.history_len());
     }
 
     #[test]

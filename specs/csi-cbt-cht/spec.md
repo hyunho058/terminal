@@ -50,7 +50,7 @@ Done when: All listed CSI, ESC, and C0 sequences are handled in `term-core` with
 
 ### D4: REP (`CSI Pn b`) tracks `last_printed: Option<char>` on `Grid` and replays through `Grid::print`
 - **Status**: assumed
-- **Rationale**: Add `last_printed: Option<char>` (initially `None`, excluded from `GridSnapshot`) to `Grid`. `Grid::print(ch)` records `self.last_printed = Some(ch)` only after the character passes display-width and margin-fit checks and is written to the grid (so dropped zero-width chars, over-wide chars when `w > cols`, or un-wrappable wide chars under `?7l` do not overwrite it). `Grid::repeat_char(&mut self, n: u16)` is a no-op when `last_printed` is `None`; otherwise it calls `self.print(ch)` `n.max(1)` times, automatically inheriting active SGR pen, DECAWM autowrap, deferred wrap (`pending_wrap`), DECSTBM scroll-on-wrap, double-width leader+spacer handling, and `break_wide_pair_at`. `last_printed` is cleared to `None` on `Grid::clear()` and RIS (`ESC c`), and is NOT cleared on intermediate SGR or cursor/mode sequences. Parameter `Pn` uses `vte`'s `u16` range with `0` -> `1` and no artificial lower cap (65535 iterations of `Grid::print` takes <1ms). **Rejected alternatives**: (1) Storing `last_printed` on `Processor` — rejected because `Grid` owns all emulation state (`saved_cursor`, `pending_wrap`, `autowrap`); (2) clearing `last_printed` on every non-print `Performer` callback — rejected because ECMA-48 leaves control-before-REP undefined and clearing on SGR/sync-update would break sequences that style between prints; (3) capping `Pn` to `cols` — rejected because multi-line repeats are valid in xterm/Alacritty.
+- **Rationale**: Add `last_printed: Option<char>` (initially `None`, excluded from `GridSnapshot`) to `Grid`. `Grid::print(ch)` records `self.last_printed = Some(ch)` only after the character passes display-width and margin-fit checks and is written to the grid (so dropped zero-width chars, over-wide chars when `w > cols`, or un-wrappable wide chars under `?7l` do not overwrite it). `Grid::repeat_char(&mut self, n: u16)` is a no-op when `last_printed` is `None`; otherwise it calls `self.print(ch)` `n.max(1)` times, automatically inheriting active SGR pen, DECAWM autowrap, deferred wrap (`pending_wrap`), DECSTBM scroll-on-wrap, double-width leader+spacer handling, and `break_wide_pair_at`. `last_printed` is cleared to `None` only on RIS (`ESC c`). It is NOT cleared by erase display (`CSI 2 J` / `CSI 3 J`, which go through `Grid::clear()`), matching xterm, nor by intermediate SGR or cursor/mode sequences. Parameter `Pn` uses `vte`'s `u16` range with `0` -> `1`. `Grid::rep_count` cuts any count above two screenfuls (`2 * rows * cols`) to two screenfuls plus the remainder modulo one row's glyphs. The repeat has settled into a cycle by then, so the visible cells, cursor and `pending_wrap` are unchanged. Only the all-`ch` scrollback rows are dropped, so a 9-byte `CSI 65535 b` cannot hold the UI thread for 65535 prints (PR #74 review). **Rejected alternatives**: (1) Storing `last_printed` on `Processor` — rejected because `Grid` owns all emulation state (`saved_cursor`, `pending_wrap`, `autowrap`); (2) clearing `last_printed` on every non-print `Performer` callback — rejected because ECMA-48 leaves control-before-REP undefined and clearing on SGR/sync-update would break sequences that style between prints; (3) capping `Pn` to `cols` — rejected because multi-line repeats are valid in xterm/Alacritty; the two-screen cap above keeps them exact.
 
 ### D5: NEL (`ESC E`) and C0 `0x0B` (VT) / `0x0C` (FF) reuse `carriage_return` and `line_feed`
 - **Status**: resolved
@@ -151,10 +151,10 @@ Done when: All listed CSI, ESC, and C0 sequences are handled in `term-core` with
 - **When**: `Terminal::advance` processes `\x1b[b` (omitted), `\x1b[0b`, or `\x1b[4b`
 - **Then**: `Terminal::snapshot()` contains `"aa"` (for omitted or `0`) or `"aaaaa"` (for `4`), with repeated cells carrying the active SGR attributes and cursor advanced past the last repeated glyph
 
-#### R3.2: REP is a no-op before any graphic print and after `CSI 2 J` or `ESC c` (RIS)
-- **Given**: A fresh 20×3 `Terminal`, or one that printed `b"x"` and then received `\x1b[2J` or `ESC c` (`\x1bc`)
+#### R3.2: REP is a no-op before any graphic print and after `ESC c` (RIS), and survives `CSI 2 J` / `CSI 3 J`
+- **Given**: A fresh 20×3 `Terminal`, or one that printed `b"x"` and then received `ESC c` (`\x1bc`), `\x1b[2J` or `\x1b[3J`
 - **When**: `Terminal::advance` processes `\x1b[5b`
-- **Then**: `Terminal::snapshot()` contains only blank cells at the cursor and `Terminal::snapshot().cursor` does not move
+- **Then**: for the fresh and RIS cases, `Terminal::snapshot()` contains only blank cells at the cursor and `Terminal::snapshot().cursor` does not move; after `\x1b[2J` or `\x1b[3J`, row 0 reads `xxxxx` and the cursor is at column 5 (xterm keeps REP's character across ED)
 
 #### R3.3: REP honors autowrap, deferred wrap, double-width characters, and ignores dropped non-printable / non-fitting chars
 - **Given**: A 6×3 `Terminal` (or 4×3 for wide-char wrapping, or 6×3 with `\x1b[?7l` DECAWM off)
@@ -210,7 +210,7 @@ No task is fenced: all work is confined to `crates/term-core` VT parsing, grid s
 - **Fulfills**: R3 (tests)
 - **Depends on**: (none) ← parallel with TT1, TT2, TT4, TT5
 - **Creates**: `crates/term-core/tests/tt3_csi_rep_tests.rs` only
-- **Work**: Create `#[test]` functions covering R3.1–R3.3 through `term_core::Terminal`. Cover REP omitted/`0`/`4` count with SGR pen inheritance (e.g. `\x1b[1m` bold), no-op on fresh terminal and after `CSI 2 J` and `ESC c` (RIS), autowrap across right margin (`b"abcde\x1b[3b"` on 6×3), DECAWM off (`\x1b[?7l`), double-width character repeat across line boundary (`"한\x1b[2b"` on 4×3 verifying valid leader+continuation cells), and dropped combining mark (`"a\u{0301}\x1b[2b"`) repeating `'a'`. Must compile against current `origin/main` (red before green).
+- **Work**: Create `#[test]` functions covering R3.1–R3.3 through `term_core::Terminal`. Cover REP omitted/`0`/`4` count with SGR pen inheritance (e.g. `\x1b[1m` bold), no-op on fresh terminal and after `ESC c` (RIS), repeat after `CSI 2 J` / `CSI 3 J`, autowrap across right margin (`b"abcde\x1b[3b"` on 6×3), DECAWM off (`\x1b[?7l`), double-width character repeat across line boundary (`"한\x1b[2b"` on 4×3 verifying valid leader+continuation cells), and dropped combining mark (`"a\u{0301}\x1b[2b"`) repeating `'a'`. Must compile against current `origin/main` (red before green).
 
 ### TT4: acceptance tests for R4's GWTs
 - **Fulfills**: R4 (tests)
@@ -233,7 +233,7 @@ No task is fenced: all work is confined to `crates/term-core` VT parsing, grid s
   2. **Grid changes (`crates/term-core/src/grid.rs`)**:
      - Add `last_printed: Option<char>` (initialized `None`, excluded from `GridSnapshot`).
      - Update `Grid::print(ch)` to set `self.last_printed = Some(ch)` after passing width/fit checks and writing the cell.
-     - Update `Grid::clear()` to set `self.last_printed = None`, and add `pub fn clear_last_printed(&mut self)` for RIS (`ESC c`).
+     - Leave `last_printed` untouched in `Grid::clear()` (erase display keeps it), and add `pub fn clear_last_printed(&mut self)` for RIS (`ESC c`).
      - Add `pub fn tab_forward(&mut self, n: u16)` using `(self.cursor.col / 8).saturating_add(n.max(1)).saturating_mul(8)` routed via `self.move_to(target, self.cursor.row)`, and delegate `Grid::tab(&mut self)` to `self.tab_forward(1)`.
      - Add `pub fn tab_backward(&mut self, n: u16)` using `if self.cursor.col == 0 { 0 } else { ((self.cursor.col - 1) / 8).saturating_sub(n.max(1) - 1) * 8 }` routed via `self.move_to(target, self.cursor.row)`.
      - Add `pub fn repeat_char(&mut self, n: u16)` that returns if `self.last_printed` is `None`, otherwise calls `self.print(ch)` `n.max(1)` times.
