@@ -106,7 +106,7 @@ impl SyntectHighlighter {
     fn line(lines: &mut HighlightLines<'static>, line: &str, foreground: [u8; 3]) -> Spans {
         let chars = line.chars().count();
         if chars > LONG_LINE_CHARS {
-            return vec![(0..chars, foreground)];
+            return plain(chars, foreground);
         }
         // The newline syntax set expects each line with its `\n`.
         let mut text = String::with_capacity(line.len() + 1);
@@ -116,11 +116,7 @@ impl SyntectHighlighter {
             Ok(pieces) => char_spans(line.len(), &pieces),
             Err(error) => {
                 tracing::warn!(%error, "file viewer: highlighting failed on a line");
-                if chars == 0 {
-                    Vec::new()
-                } else {
-                    vec![(0..chars, foreground)]
-                }
+                plain(chars, foreground)
             }
         }
     }
@@ -142,6 +138,17 @@ impl Highlighter for SyntectHighlighter {
             .iter()
             .map(|line| Self::line(state, line, foreground))
             .collect()
+    }
+}
+
+/// A line of `chars` chars drawn unhighlighted: one foreground span, or none for an empty
+/// line, which is what `char_spans` gives an empty line too. Used past the long-line cap
+/// and when syntect fails on a line (which no test can make it do, so this is its own fn).
+fn plain(chars: usize, foreground: [u8; 3]) -> Spans {
+    if chars == 0 {
+        Vec::new()
+    } else {
+        vec![(0..chars, foreground)]
     }
 }
 
@@ -292,6 +299,16 @@ mod tests {
         assert_eq!(t.background, [0x2b, 0x30, 0x3b]);
         assert_eq!(t.foreground, [0xc0, 0xc5, 0xce]);
         assert_ne!(t.current_match, t.find_match);
+    }
+
+    #[test]
+    fn plain_is_one_foreground_span_and_nothing_for_an_empty_line() {
+        let fg = [7, 8, 9];
+        assert_eq!(plain(0, fg), Vec::new());
+        assert_eq!(plain(1, fg), vec![(0..1, fg)]);
+        assert_eq!(plain(12, fg), vec![(0..12, fg)]);
+        // Agrees with the parsed path on an empty line.
+        assert_eq!(char_spans(0, &[]), plain(0, fg));
     }
 
     #[test]

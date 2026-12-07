@@ -451,6 +451,12 @@ a message in the viewer and never crashes (inferred, confirmed).
 
     Here `{name}` is the file name (the last path component) and `{size}` is base 1024
     with one decimal. The header always carries the full `~`-shortened path.
+  - **The worker dies.** A worker that disconnects without a `Failed` (a panic in a
+    dependency) before the document arrives shows `Cannot read {name}`. One that dies
+    after the document is shown leaves it on screen, appends
+    `  · highlighting and search stopped` to the header, and the search counter reads
+    `search unavailable` for any query it never answered. (Amended 2026-12-06: the
+    first build left the late case to the log alone.)
   - **Logging.** Each failure is logged once with `tracing::warn!`, naming the path and the
     error.
   - **Before the document arrives.** From the open until the document or a failure
