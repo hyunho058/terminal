@@ -91,14 +91,62 @@ pub struct Rival {
 /// a real `$HOME`. Any missing field, bad JSON, or unreadable file yields `None` — this
 /// is an undocumented on-disk detail of another program, so it must never be load-bearing
 /// beyond "use it when it is there".
+///
+/// **A parked session is followed to its job.** Claude Code (2.1.34x) can *park* an interactive
+/// session: the conversation is forked into a background job (`kind: "bg"`, its own pid, a
+/// **new** session id and log), and the interactive process's record keeps its old `sessionId`
+/// but gains `parkedJobId`. The old log then never grows again — measured 2026-12-15: 57
+/// minutes stale while the job's log was written to the second — so reading `sessionId`
+/// alone pins the panel to a dead log (`IDLE`, no tasks, no agents) while the tab is busy.
+/// When `parkedJobId` names a job record, its `sessionId` and `cwd` are what this returns.
+/// `started_at_ms` stays the interactive record's own, because [`validated_session_id`]
+/// checks it against the pid the caller asked about, which is the interactive process.
+/// No job record found (not written yet, or the format moved) falls back to `sessionId`,
+/// today's behaviour.
 pub fn registered_session_in(sessions_root: &Path, pid: u32) -> Option<Registered> {
-    let text = std::fs::read_to_string(sessions_root.join(format!("{pid}.json"))).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
-    Some(Registered {
+    let v = read_record(sessions_root, pid)?;
+    let mut reg = Registered {
         session_id: v.get("sessionId").and_then(Value::as_str)?.to_string(),
         cwd: PathBuf::from(v.get("cwd").and_then(Value::as_str)?),
         started_at_ms: v.get("startedAt").and_then(Value::as_u64)?,
-    })
+    };
+    if let Some(job) = v.get("parkedJobId").and_then(Value::as_str) {
+        if let Some((session_id, cwd)) = parked_job_session(sessions_root, job) {
+            reg.session_id = session_id;
+            reg.cwd = cwd;
+        }
+    }
+    Some(reg)
+}
+
+fn read_record(sessions_root: &Path, pid: u32) -> Option<Value> {
+    let text = std::fs::read_to_string(sessions_root.join(format!("{pid}.json"))).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The `(sessionId, cwd)` of the background job record whose `jobId` is `job` — the newest
+/// by `startedAt` if more than one names it. Scans only when a record is parked, which is the
+/// rare case; a directory that cannot be listed is `None`, never an error.
+fn parked_job_session(sessions_root: &Path, job: &str) -> Option<(String, PathBuf)> {
+    std::fs::read_dir(sessions_root)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| {
+            let text = std::fs::read_to_string(e.path()).ok()?;
+            let v: Value = serde_json::from_str(&text).ok()?;
+            if v.get("jobId").and_then(Value::as_str) != Some(job)
+                || v.get("kind").and_then(Value::as_str) != Some("bg")
+            {
+                return None;
+            }
+            let started = v.get("startedAt").and_then(Value::as_u64).unwrap_or(0);
+            let id = v.get("sessionId").and_then(Value::as_str)?.to_string();
+            let cwd = PathBuf::from(v.get("cwd").and_then(Value::as_str)?);
+            Some((started, id, cwd))
+        })
+        .max_by_key(|(started, ..)| *started)
+        .map(|(_, id, cwd)| (id, cwd))
 }
 
 /// `~/.claude/sessions/<pid>.json`, if `$HOME` is set and the file parses.
@@ -2240,6 +2288,52 @@ mod tests {
             None,
             "startedAt not a number"
         );
+    }
+
+    #[test]
+    fn a_parked_session_names_its_background_job_s_log() {
+        // Both records transcribed from a live machine (2026-12-15), trimmed: the interactive
+        // `claude` parked its conversation into job 5d752895, which runs as its own `bg`
+        // process with a new session id. The old id's log never grew again.
+        let root = temp_dir("registry-parked");
+        std::fs::write(
+            root.join("92885.json"),
+            r#"{"pid":92885,"sessionId":"3bfc7af8-7eee-482b-a450-b363044cce56","cwd":"/Users/x/terminal-feat-folder-viewer","startedAt":1797298905504,"version":"2.1.347","kind":"interactive","status":"idle","parkedJobId":"5d752895"}"#,
+        )
+        .unwrap();
+        // A stale job record for the same id, older: the newest must win.
+        std::fs::write(
+            root.join("90000.json"),
+            r#"{"pid":90000,"sessionId":"00000000-0000-0000-0000-000000000000","cwd":"/old","startedAt":1797300000000,"kind":"bg","jobId":"5d752895"}"#,
+        )
+        .unwrap();
+        // Same jobId but not a background record: never followed.
+        std::fs::write(
+            root.join("90001.json"),
+            r#"{"pid":90001,"sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/x","startedAt":1797400000000,"kind":"interactive","jobId":"5d752895"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("96034.json"),
+            r#"{"pid":96034,"sessionId":"5d752895-db12-4ba0-9a2a-c3945e5ca9d6","cwd":"/Users/x/terminal-feat-folder-viewer","startedAt":1797317731522,"kind":"bg","jobId":"5d752895","status":"busy"}"#,
+        )
+        .unwrap();
+
+        let r = registered_session_in(&root, 92885).expect("reads the record");
+        assert_eq!(r.session_id, "5d752895-db12-4ba0-9a2a-c3945e5ca9d6");
+        assert_eq!(r.cwd, PathBuf::from("/Users/x/terminal-feat-folder-viewer"));
+        // Validation is against pid 92885's start, so the timestamp is the interactive one's.
+        assert_eq!(r.started_at_ms, 1_797_298_905_504);
+
+        // No job record for the parked id: the record's own sessionId, as before.
+        std::fs::write(
+            root.join("5.json"),
+            r#"{"pid":5,"sessionId":"3bfc7af8-7eee-482b-a450-b363044cce56","cwd":"/y","startedAt":1,"parkedJobId":"ffffffff"}"#,
+        )
+        .unwrap();
+        let r = registered_session_in(&root, 5).expect("reads the record");
+        assert_eq!(r.session_id, "3bfc7af8-7eee-482b-a450-b363044cce56");
+        assert_eq!(r.cwd, PathBuf::from("/y"));
     }
 
     #[test]
