@@ -297,6 +297,12 @@ struct Running {
     /// While this is `Some`, the resize owns the pointer: `CursorMoved` drives the width
     /// and skips hover resolution, and `CursorLeft` does not end the gesture.
     resize_drag: Option<ResizeDrag>,
+    /// The file-tree dock's band as last sent to the overlays (file-tree-browser R2), so
+    /// `sync_file_dock` sends it only when it moves.
+    dock_geom: Option<renderer::file_dock::DockGeom>,
+    /// The active tab's folder the open dock last stood for (file-tree-browser D18), so
+    /// `sync_file_dock` tells the tree only when a `cd` or a tab switch moves it.
+    dock_cwd: Option<PathBuf>,
     /// Where the sidebar size is persisted (tab-resize D2). `None` when the platform gave
     /// us no config directory — the session then works normally but does not remember.
     config_path: Option<PathBuf>,
@@ -551,6 +557,8 @@ impl App {
             mouse_reported: None,
             cursor_icon: CursorIcon::Default,
             resize_drag: None,
+            dock_geom: None,
+            dock_cwd: None,
             config_path,
             written_sidebar: Vec::new(),
             written_monitor: Vec::new(),
@@ -909,9 +917,10 @@ impl Running {
     /// handler writes today, but one that did would be sending the user's bytes, and must
     /// snap a scrolled-back viewport like any other input.
     ///
-    /// `covering` picks the route (session-flow-graph D6): `true` offers the press to the
-    /// open window-covering graph only, `false` to the visible band overlays.
-    fn press_overlays(&mut self, p: [f32; 2], covering: bool) -> (Handled, Vec<AppRequest>) {
+    /// `owner` picks the route (session-flow-graph D6, file-tree-browser R2): the open
+    /// window-covering graph only, the file-tree dock only, or the other visible band
+    /// overlays.
+    fn press_overlays(&mut self, p: [f32; 2], owner: PointerOwner) -> (Handled, Vec<AppRequest>) {
         let active = self.tabs.active_index();
         let count = self.tabs.len();
         let cwd = self.tabs.active_cwd(&self.tabmeta_snapshot);
@@ -921,10 +930,10 @@ impl Running {
         let mut ctx = AppCtx::new(&mut probe, count, active, cwd)
             .with_active_tab(active_tab, None)
             .with_shell_pid(shell_pid);
-        let handled = if covering {
-            self.overlays.press_covering(p, &mut ctx)
-        } else {
-            self.overlays.press(p, &mut ctx)
+        let handled = match owner {
+            PointerOwner::Graph => self.overlays.press_covering(p, &mut ctx),
+            PointerOwner::Dock => self.overlays.press_dock(p, &mut ctx),
+            _ => self.overlays.press(p, &mut ctx),
         };
         let requests = ctx.take_requests();
         if probe.wrote() {
@@ -948,14 +957,56 @@ impl Running {
             self.viewport_w(),
             self.renderer.right_inset(),
         );
+        let in_dock = input::in_left_dock(
+            self.last_cursor.0,
+            self.renderer.sidebar_band(),
+            self.renderer.left_dock(),
+        );
         let in_sidebar =
             sidebar_layout::hit_test(p, self.scroll, &self.sidebar_input(), self.collapsed())
                 .is_some();
         input::pointer_owner(
             self.overlays.covering_visible(),
             in_monitor_band,
+            in_dock,
             in_sidebar,
         )
+    }
+
+    /// Keep the file-tree dock's band in step with the tree (file-tree-browser R2): reserve
+    /// it while the tree is showing, refit the grid when that moves its columns, and tell
+    /// the tree where its band is whenever that changes. Called at the top of every frame,
+    /// so every way of opening or closing the tree, and every resize, sidebar drag or
+    /// collapse that moves the band, reaches it before the frame is drawn.
+    fn sync_file_dock(&mut self) {
+        let want = self.overlays.left_dock_visible();
+        if want != self.renderer.file_dock_open() {
+            let before = self.renderer.grid_size();
+            self.renderer.set_file_dock_open(want);
+            if input::needs_refit(before, self.renderer.grid_size()) {
+                crate::settings::refit(&self.renderer, &mut self.tabs);
+            }
+            self.redraw();
+        }
+        let geom = renderer::file_dock::DockGeom {
+            x: self.renderer.sidebar_band(),
+            w: self.renderer.left_dock(),
+            h: self.window.inner_size().height as f32,
+            scale: self.renderer.scale_factor() as f32,
+        };
+        if geom.w > 0.0 && self.dock_geom != Some(geom) {
+            self.dock_geom = Some(geom);
+            self.overlays.command(&OverlayCommand::DockGeometry(geom));
+        }
+        // D18: the open tree follows the active tab's folder. Read from the published
+        // snapshot only, never the pid lookup `active_cwd` falls back to, because this runs
+        // every frame.
+        let id = self.tabs.active().id;
+        let now = self.tabmeta_snapshot.get(id).and_then(|m| m.cwd.as_deref());
+        if let Some(cwd) = crate::tree_view::follow_cwd(&mut self.dock_cwd, want, now) {
+            self.overlays.command(&OverlayCommand::FollowCwd(cwd));
+            self.redraw();
+        }
     }
 
     /// Apply the tab mutations recorded during dispatch (sticky-tab-title R1.4/R3.6),
@@ -1024,6 +1075,18 @@ impl Running {
                 AppRequest::CopyToClipboard(text) => {
                     // session-overview-ui D22 — the detail's `Copy resume cmd`.
                     crate::copy::write_clipboard_string(&text);
+                }
+                AppRequest::OpenFile(path) => {
+                    // file-tree-browser D9 — a file opened from the tree, sized to the
+                    // window now, exactly as a ⌘-clicked path is.
+                    let cells = self.window_cells();
+                    self.overlays.command(&OverlayCommand::OpenFile {
+                        path,
+                        line: None,
+                        col: None,
+                        cells,
+                    });
+                    self.redraw();
                 }
             }
         }
@@ -1393,7 +1456,7 @@ impl Running {
     /// no app-side geometry (SD2/D3). `sidebar_w` is read **live** so a post-toggle build
     /// sees the new width; `row_h` comes from `sidebar_row::layout`, never a local formula.
     fn sidebar_input(&self) -> SidebarLayoutInput {
-        let sidebar_w = self.renderer.left_inset();
+        let sidebar_w = self.renderer.sidebar_band();
         let size = self.window.inner_size();
         let viewport = [size.width as f32, size.height as f32];
         let scale = self.renderer.scale_factor();
@@ -1430,7 +1493,7 @@ impl Running {
     /// Whether the sidebar is collapsed — the renderer's inset is the single source of
     /// truth (D5), so the app stores no boolean.
     fn collapsed(&self) -> bool {
-        self.renderer.left_inset() <= 0.0
+        self.renderer.sidebar_band() <= 0.0
     }
 
     /// Publish the scroll offset (and the header height) to the row layer so the drawn
@@ -1718,8 +1781,8 @@ impl Running {
         )
     }
 
-    /// Tell the overlays the window's cell grid (file-viewer D5). Called from **every**
-    /// place the viewport or the cell size changes — `Resized`, `ScaleFactorChanged`, a
+    /// Tell the overlays the window's cell grid (file-viewer D5). Called at launch and from
+    /// **every** place the viewport or the cell size changes — `Resized`, `ScaleFactorChanged`, a
     /// font chord and a config reload — so an open viewer re-wraps and a later open starts
     /// from the current size.
     fn send_window_cells(&mut self) {
@@ -1740,7 +1803,7 @@ impl Running {
     /// gesture.
     fn begin_resize(&mut self, edge: ResizeEdge) {
         let edge_x = match edge {
-            ResizeEdge::Sidebar => self.renderer.left_inset(),
+            ResizeEdge::Sidebar => self.renderer.sidebar_band(),
             ResizeEdge::Monitor => {
                 input::monitor_edge_x(self.viewport_w(), self.renderer.right_inset())
             }
@@ -2865,11 +2928,24 @@ impl ApplicationHandler<UserEvent> for App {
                 let owner = inner.pointer_owner();
 
                 if button == MouseButton::Left {
+                    // The file-tree dock takes the keyboard on a press in its band and gives it
+                    // back on any other (file-tree-browser R2). Its band is its own: a press
+                    // there acts on the tree and on nothing under it.
+                    if owner == PointerOwner::Dock {
+                        let (_, requests) = inner.press_overlays(p, PointerOwner::Dock);
+                        if !inner.apply_requests(requests) {
+                            event_loop.exit();
+                            return;
+                        }
+                        inner.window.request_redraw();
+                        return;
+                    }
+                    inner.overlays.press_elsewhere();
                     // An open session-flow graph takes the press before every other handler, and
                     // keeps it whether or not it lands on a card (session-flow-graph D6/R2.3): a
                     // press falling through would start a selection under a covered screen.
                     if owner == PointerOwner::Graph {
-                        let (_, requests) = inner.press_overlays(p, true);
+                        let (_, requests) = inner.press_overlays(p, PointerOwner::Graph);
                         if !inner.apply_requests(requests) {
                             event_loop.exit();
                             return;
@@ -2882,7 +2958,7 @@ impl ApplicationHandler<UserEvent> for App {
                     // its columns rather than covering them, so a press inside its band was
                     // never the grid's to begin with.
                     if owner == PointerOwner::Monitor {
-                        let (handled, requests) = inner.press_overlays(p, false);
+                        let (handled, requests) = inner.press_overlays(p, PointerOwner::Monitor);
                         // What the press asked for — a graph card's `ActivateTab` (session-flow-
                         // graph D7) — is applied before anything else runs, so it is never
                         // dropped, consumed or not.
@@ -2959,6 +3035,13 @@ impl ApplicationHandler<UserEvent> for App {
                                 }
                             }
                             SidebarAction::Collapse => inner.toggle_sidebar(true),
+                            SidebarAction::ToggleFileTree => {
+                                let cwd = inner.tabs.active_cwd(&inner.tabmeta_snapshot);
+                                inner
+                                    .overlays
+                                    .command(&OverlayCommand::ToggleFileTree { cwd });
+                                inner.window.request_redraw();
+                            }
                             SidebarAction::Expand => inner.toggle_sidebar(false),
                             SidebarAction::OpenMenu(i) => inner.open_card_menu(i),
                             SidebarAction::MenuItem(i) => {
@@ -3162,6 +3245,11 @@ impl ApplicationHandler<UserEvent> for App {
                             });
                             inner.redraw();
                         }
+                        // A folder goes to the file tree (file-tree-browser D11).
+                        ClickTarget::Folder(path) => {
+                            inner.overlays.command(&OverlayCommand::OpenFolder { path });
+                            inner.redraw();
+                        }
                     }
                 }
             }
@@ -3193,6 +3281,12 @@ impl ApplicationHandler<UserEvent> for App {
                 // at the panel's two ends. `Passthrough` is the panel declining — it is at
                 // that end and the gesture pushes further into it — so the event falls
                 // through to the grid below.
+                } else if owner == PointerOwner::Dock {
+                    // The dock's band is its own (file-tree-browser R2): at an end of the
+                    // tree the notch goes nowhere, never to the grid beside it.
+                    if inner.overlays.wheel_dock(wd, cell_h) == Handled::Consumed {
+                        inner.window.request_redraw();
+                    }
                 } else if owner == PointerOwner::Monitor
                     && inner.overlays.wheel(wd, cell_h) == Handled::Consumed
                 {
@@ -3332,6 +3426,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
 
             WindowEvent::RedrawRequested => {
+                inner.sync_file_dock();
                 // Re-clone the grid only on a real content change (D7). On an idle
                 // continuous frame `snapshot_dirty` is false, so we reuse the cached
                 // snapshot — the renderer then sees an equal snapshot and skips the

@@ -523,10 +523,14 @@ impl Overlay for RenameOverlay {
             OverlayCommand::RestoreMonitor { .. } => Handled::Passthrough,
             // Addressed to the file viewer (file-viewer D4/D5), which sits at priority 400,
             // above this overlay, and always consumes both — so neither normally reaches
-            // here. Passed through, never consumed, for the reason `RestoreMonitor` is.
-            OverlayCommand::OpenFile { .. } | OverlayCommand::WindowCells(_) => {
-                Handled::Passthrough
-            }
+            // here. Passed through, never consumed, for the reason `RestoreMonitor` is. The
+            // file tree's four (file-tree-browser D11, D18, R2) are the tree's, above this one.
+            OverlayCommand::OpenFile { .. }
+            | OverlayCommand::OpenFolder { .. }
+            | OverlayCommand::ToggleFileTree { .. }
+            | OverlayCommand::FollowCwd(_)
+            | OverlayCommand::DockGeometry(_)
+            | OverlayCommand::WindowCells(_) => Handled::Passthrough,
         }
     }
 }

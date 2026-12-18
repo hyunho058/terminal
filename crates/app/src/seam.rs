@@ -165,6 +165,10 @@ pub enum AppRequest {
     /// `Copy resume cmd`). A request rather than a direct pasteboard write so a test can
     /// observe it (R7.8).
     CopyToClipboard(String),
+    /// Open this file in the file viewer (file-tree-browser D9): Enter or a press on a file
+    /// in the tree. An overlay cannot command another, so the app turns this into
+    /// [`OverlayCommand::OpenFile`] sized to the window.
+    OpenFile(PathBuf),
 }
 
 impl<'a> AppCtx<'a> {
@@ -253,6 +257,11 @@ impl<'a> AppCtx<'a> {
     /// Ask the app to put `text` on the clipboard (session-overview-ui D22).
     pub fn copy_to_clipboard(&mut self, text: String) {
         self.requests.push(AppRequest::CopyToClipboard(text));
+    }
+
+    /// Ask the app to open `path` in the file viewer (file-tree-browser D9).
+    pub fn open_file(&mut self, path: PathBuf) {
+        self.requests.push(AppRequest::OpenFile(path));
     }
 
     /// Drain the requests recorded during dispatch, in the order they were made. Called
@@ -345,6 +354,21 @@ pub trait Overlay {
     fn covers_window(&self) -> bool {
         false
     }
+    /// Whether this overlay, while visible, is the file-tree dock beside the sidebar
+    /// (file-tree-browser R2). The app reserves the dock's band while one is visible, and
+    /// offers it the presses and wheel events in that band only, through
+    /// [`OverlayHost::press_dock`] and [`OverlayHost::wheel_dock`].
+    ///
+    /// Default: no.
+    fn docks_left(&self) -> bool {
+        false
+    }
+    /// A left press landed outside this overlay's band (file-tree-browser R2): the dock
+    /// hands the keyboard back to the terminal. Delivered to every visible overlay through
+    /// [`OverlayHost::press_elsewhere`].
+    ///
+    /// Default: nothing to give back.
+    fn on_press_elsewhere(&mut self) {}
     /// The overlay's draw layer, registered with the renderer.
     ///
     /// Default: a no-op layer, for an overlay that draws through **someone else's**
@@ -535,9 +559,11 @@ impl OverlayHost {
     /// Visibility gates this where it deliberately does not gate `dispatch`: a key can open a
     /// hidden overlay, but a wheel event over a band that is not on screen belongs to
     /// whatever *is* — there is nothing there to scroll.
+    ///
+    /// The dock is never offered it: it is reached through [`Self::wheel_dock`] alone.
     pub fn wheel(&mut self, delta: crate::input::WheelDelta, cell_h: f32) -> Handled {
         for o in &mut self.overlays {
-            if o.visible() && o.on_wheel(delta, cell_h) == Handled::Consumed {
+            if o.visible() && !o.docks_left() && o.on_wheel(delta, cell_h) == Handled::Consumed {
                 return Handled::Consumed;
             }
         }
@@ -552,13 +578,51 @@ impl OverlayHost {
     /// Requests the taker records land in `ctx`; the caller drains them with
     /// [`AppCtx::take_requests`] (session-flow-viewer D7), so an `ActivateTab` is never
     /// dropped.
+    ///
+    /// The dock is never offered it: it is reached through [`Self::press_dock`] alone.
     pub fn press(&mut self, point: [f32; 2], ctx: &mut AppCtx) -> Handled {
         for o in &mut self.overlays {
-            if o.visible() && o.on_press(point, ctx) == Handled::Consumed {
+            if o.visible() && !o.docks_left() && o.on_press(point, ctx) == Handled::Consumed {
                 return Handled::Consumed;
             }
         }
         Handled::Passthrough
+    }
+
+    /// Is the file-tree dock showing (file-tree-browser R2)? The app reserves its band
+    /// exactly while this is true.
+    pub fn left_dock_visible(&self) -> bool {
+        self.overlays.iter().any(|o| o.docks_left() && o.visible())
+    }
+
+    /// Offer a left press in the dock's band to the visible dock (file-tree-browser R2).
+    pub fn press_dock(&mut self, point: [f32; 2], ctx: &mut AppCtx) -> Handled {
+        for o in &mut self.overlays {
+            if o.docks_left() && o.visible() && o.on_press(point, ctx) == Handled::Consumed {
+                return Handled::Consumed;
+            }
+        }
+        Handled::Passthrough
+    }
+
+    /// Offer a wheel event in the dock's band to the visible dock (file-tree-browser R2).
+    pub fn wheel_dock(&mut self, delta: crate::input::WheelDelta, cell_h: f32) -> Handled {
+        for o in &mut self.overlays {
+            if o.docks_left() && o.visible() && o.on_wheel(delta, cell_h) == Handled::Consumed {
+                return Handled::Consumed;
+            }
+        }
+        Handled::Passthrough
+    }
+
+    /// A left press landed anywhere but the dock (file-tree-browser R2): every visible
+    /// overlay hears it, and the dock gives the keyboard back.
+    pub fn press_elsewhere(&mut self) {
+        for o in &mut self.overlays {
+            if o.visible() {
+                o.on_press_elsewhere();
+            }
+        }
     }
 
     /// Is a window-covering overlay up (session-flow-graph D6)? The `graph_visible` input
@@ -832,8 +896,8 @@ pub enum OverlayCommand {
         shell_pid: Option<u32>,
     },
     /// Open `path` in the file viewer, scrolled to `line` (1-based) when one was given
-    /// (file-viewer D3, D9) — a ⌘-click on a lit path. First-wins: the viewer, at priority
-    /// 400, always consumes it.
+    /// (file-viewer D3, D9) — a ⌘-click on a lit path, or a file opened from the file tree.
+    /// First-wins: the viewer, at priority 400, always consumes it.
     ///
     /// `cells` travels with it because the viewer lays the file out against the window
     /// before anything else has told it the window's size (D5).
@@ -843,6 +907,20 @@ pub enum OverlayCommand {
         col: Option<u32>,
         cells: WindowCells,
     },
+    /// Open the file tree rooted at the folder `path` (file-tree-browser D11) — a ⌘-click on
+    /// a lit folder. First-wins: the tree always consumes it.
+    OpenFolder { path: PathBuf },
+    /// Open the file tree on `cwd`'s project, or close it (file-tree-browser R2) — the
+    /// sidebar header's folder button, the chord's twin. First-wins: the tree takes it.
+    ToggleFileTree { cwd: Option<PathBuf> },
+    /// The active tab's folder moved while the file-tree dock is open — a `cd`, or a switch
+    /// to another tab (file-tree-browser D18). First-wins: an open tree takes it and opens
+    /// again on that folder's project; a hidden one passes it through.
+    FollowCwd(PathBuf),
+    /// The file-tree dock's band moved or resized (file-tree-browser R2): the app sends it
+    /// whenever the geometry it last sent changes. First-wins: the tree takes it, open or
+    /// not, so its next open lays out against the current band.
+    DockGeometry(renderer::file_dock::DockGeom),
     /// The viewport or the cell size changed (file-viewer D5): a window resize, a
     /// scale-factor change, a font zoom or a config reload. First-wins, and the viewer
     /// always consumes it, visible or not, so a later open starts from the current size.

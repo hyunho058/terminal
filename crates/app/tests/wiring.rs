@@ -49,8 +49,8 @@ fn priorities(overlays: &[Box<dyn Overlay>]) -> Vec<i32> {
 fn every_feature_extension_is_registered() {
     assert_eq!(
         feature_overlays(None, no_deadline()).len(),
-        7,
-        "the overlay set changed — file viewer, session graph, rename, ai-monitor, image \
+        8,
+        "the overlay set changed — file viewer, file tree, session graph, rename, ai-monitor, image \
          presenter, selection presenter, region capture. If a feature was added, assert its \
          priority below too; if one was removed, say so here."
     );
@@ -73,14 +73,14 @@ fn the_registered_set_reaches_the_live_registries() {
     let mut set = feature_registrations(None, None);
     assert_eq!(
         set.counts(),
-        (2, 7),
-        "the assembled set changed — 2 handlers (Cmd+V, Cmd+C), 7 overlays"
+        (2, 8),
+        "the assembled set changed — 2 handlers (Cmd+V, Cmd+C), 8 overlays"
     );
 
     let (router, host, layers) = set.install();
     assert_eq!(
         host.priorities(),
-        vec![400, 300, 200, 100, 0, 0, 0],
+        vec![400, 300, 250, 200, 100, 0, 0, 0],
         "the overlays that reached the host, in the order it offers keys to them"
     );
     assert_eq!(
@@ -90,7 +90,7 @@ fn the_registered_set_reaches_the_live_registries() {
     );
     assert_eq!(
         layers.len(),
-        7,
+        8,
         "every overlay contributes a DrawLayer; one that reaches the host without \
          its layer eats keys and draws nothing"
     );
@@ -121,18 +121,18 @@ fn the_metadata_pump_joins_the_set_the_app_runs() {
     let mut set = feature_registrations(None, Some(handle));
     assert_eq!(
         set.counts(),
-        (2, 8),
+        (2, 9),
         "the pump did not join the assembled set"
     );
 
     let (_, host, layers) = set.install();
     assert_eq!(
         host.priorities(),
-        vec![400, 300, 200, 100, 0, 0, 0, i32::MIN],
+        vec![400, 300, 250, 200, 100, 0, 0, 0, i32::MIN],
         "the pump must reach the host, and must sit behind every real overlay so \
          it can never take a key from one"
     );
-    assert_eq!(layers.len(), 8, "the pump's no-op layer went missing");
+    assert_eq!(layers.len(), 9, "the pump's no-op layer went missing");
 }
 
 /// D8a.1: an open rename field owns the keyboard, so it must sit ahead of the
@@ -144,7 +144,7 @@ fn the_rename_field_outranks_the_ai_monitor_panel() {
     let prios = priorities(&overlays);
     assert_eq!(
         prios,
-        vec![400, 300, 200, 100, 0, 0, 0],
+        vec![400, 300, 250, 200, 100, 0, 0, 0],
         "registration priorities changed; keyboard ownership between features \
          depends on this order (D8a.1). region-capture sits at 0, BELOW the rename \
          field — its D1 'an open rename field swallows the chord' is only true \
@@ -160,7 +160,8 @@ fn the_rename_field_outranks_the_ai_monitor_panel() {
 ///
 /// file-viewer D1 added the second covering overlay: the file viewer at 400, above the
 /// graph, so a viewer opened over the open overview owns the keyboard. The covering set is
-/// asserted whole, so a third arriving unannounced fails here.
+/// asserted whole, so a third arriving unannounced fails here. The file tree is not one:
+/// it docks beside the sidebar at 250, under the overview (file-tree-browser, 2026-12-17).
 #[test]
 fn the_session_graph_outranks_every_other_overlay() {
     let overlays = feature_overlays(None, no_deadline());

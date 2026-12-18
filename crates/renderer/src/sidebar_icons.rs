@@ -57,6 +57,15 @@ pub enum Icon {
     Folder,
     /// Card branch marker — the mock's branch glyph (12px, stroke 2).
     CardBranch,
+    // ---- file-tree-browser R2: the file-tree dock's own icons.
+    /// A closed folder's fold mark.
+    ChevronRight,
+    /// An open folder's fold mark.
+    ChevronDown,
+    /// A file row: a page with a folded corner.
+    Document,
+    /// The dock's files tab: two stacked pages.
+    Files,
 }
 
 /// A stroke primitive in the 24×24 unit box.
@@ -212,6 +221,38 @@ const CARD_BRANCH: &[Stroke] = &[
     Stroke::Line(12.07, 14.72, 7.0, 17.2),
 ];
 
+const CHEVRON_RIGHT: &[Stroke] = &[
+    Stroke::Line(9.0, 5.5, 15.5, 12.0),
+    Stroke::Line(15.5, 12.0, 9.0, 18.5),
+];
+
+const CHEVRON_DOWN: &[Stroke] = &[
+    Stroke::Line(5.5, 9.0, 12.0, 15.5),
+    Stroke::Line(12.0, 15.5, 18.5, 9.0),
+];
+
+const DOCUMENT: &[Stroke] = &[
+    Stroke::Line(6.0, 3.5, 14.0, 3.5),
+    Stroke::Line(14.0, 3.5, 19.0, 8.5),
+    Stroke::Line(19.0, 8.5, 19.0, 20.5),
+    Stroke::Line(19.0, 20.5, 6.0, 20.5),
+    Stroke::Line(6.0, 20.5, 6.0, 3.5),
+    Stroke::Line(14.0, 3.5, 14.0, 8.5),
+    Stroke::Line(14.0, 8.5, 19.0, 8.5),
+];
+
+const FILES: &[Stroke] = &[
+    Stroke::Line(9.0, 3.0, 15.5, 3.0),
+    Stroke::Line(15.5, 3.0, 20.0, 7.5),
+    Stroke::Line(20.0, 7.5, 20.0, 17.0),
+    Stroke::Line(20.0, 17.0, 9.0, 17.0),
+    Stroke::Line(9.0, 17.0, 9.0, 3.0),
+    Stroke::Line(15.5, 3.0, 15.5, 7.5),
+    Stroke::Line(15.5, 7.5, 20.0, 7.5),
+    Stroke::Line(5.0, 7.0, 5.0, 21.0),
+    Stroke::Line(5.0, 21.0, 15.0, 21.0),
+];
+
 fn strokes(icon: Icon) -> &'static [Stroke] {
     match icon {
         Icon::Filter => FILTER,
@@ -231,6 +272,10 @@ fn strokes(icon: Icon) -> &'static [Stroke] {
         Icon::Prompt => PROMPT,
         Icon::Folder => FOLDER,
         Icon::CardBranch => CARD_BRANCH,
+        Icon::ChevronRight => CHEVRON_RIGHT,
+        Icon::ChevronDown => CHEVRON_DOWN,
+        Icon::Document => DOCUMENT,
+        Icon::Files => FILES,
     }
 }
 
@@ -252,6 +297,7 @@ pub fn stroke_w(icon: Icon) -> f32 {
         Icon::CardCross => 3.0,
         // Filled bars have no stroke; the value only sizes the box-escape margin.
         Icon::CardPause | Icon::Prompt | Icon::Folder | Icon::CardBranch => 2.0,
+        Icon::ChevronRight | Icon::ChevronDown | Icon::Document | Icon::Files => 1.8,
     }
 }
 

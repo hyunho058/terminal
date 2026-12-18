@@ -33,7 +33,10 @@ working alongside AI coding agents.
 - **Region capture** (Cmd+Shift+G): drag a rectangle; the PNG's path is typed into the
   tab that started the capture.
 - Inline images over the **Kitty graphics protocol**.
-- **Hyperlinks:** hold ⌘ to highlight a URL under the pointer, then click to open it.
+- **Hyperlinks:** hold ⌘ to highlight a URL or a path under the pointer, then click: a URL
+  opens in the browser, a file in a read-only viewer, a folder in the file tree.
+- **File tree** (Cmd+Shift+E, or the folder button atop the sidebar): a panel docked beside
+  the sidebar that browses the tab's project and opens its files.
 - **Korean IME:** composition preedit, and Cmd chords that keep working under the 2-Set
   Korean input source.
 - zsh shell integration (OSC 133) through a private `ZDOTDIR`. Your own startup files
@@ -92,11 +95,12 @@ target/release/crewterm`. Logs go to **stdout**.
 | Cmd+Shift+M | Toggle the AI monitor panel |
 | Cmd+Opt+1 … Cmd+Opt+6 | Jump to a section of the AI monitor |
 | Cmd+Shift+F | Toggle the Agent Monitor overview (`Esc` goes back / closes) |
+| Cmd+Shift+E | Toggle the file tree of the tab's project (Enter opens a file, `Esc` closes while the tree has the keyboard; click the terminal to type there) |
 | Cmd+Shift+G | Capture a screen region and type its path |
 | Cmd+C / Cmd+V | Copy selection / paste text or an image |
 | Cmd+= / Cmd+- / Cmd+0 | Font size up / down / reset |
 | Cmd+, | Open Settings |
-| ⌘ + hover, click | Highlight and open a link |
+| ⌘ + hover, click | Highlight and open a link, a file or a folder |
 
 ---
 

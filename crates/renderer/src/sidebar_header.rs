@@ -154,6 +154,7 @@ pub fn build_shapes(
 
     // The two live buttons — new-tab (plus) and hide (panel), hover-aware (D10).
     for (region, icon) in [
+        (ChromeRegion::FileTree, Icon::Folder),
         (ChromeRegion::NewTab, Icon::Plus),
         (ChromeRegion::HideSidebar, Icon::Panel),
     ] {
@@ -194,7 +195,7 @@ impl DrawLayer for SidebarChromeLayer {
         }
         // D3: collapsedness is read from the inset (the number grid_dims already uses) —
         // the OPPOSITE guard to the row layer, which stops drawing here as this one starts.
-        let collapsed = ctx.left_inset <= 0.0;
+        let collapsed = ctx.left_inset - ctx.left_dock <= 0.0;
 
         // Row count feeds the input; the header/restore geometry does not use row_h, so a
         // missing published card layout (collapsed session) is harmless.

@@ -2640,15 +2640,20 @@ mod tests {
     #[test]
     fn r0_5_the_sidebar_has_no_ai_monitor_region() {
         use crate::sidebar_layout::{ChromeRegion, SidebarRegion};
-        // Exhaustive, with no `_` arm: a fourth chrome target — which is what an
-        // `ai-monitor` row would be — stops this compiling.
+        // Exhaustive, with no `_` arm: a fifth chrome target — which is what an
+        // `ai-monitor` row would be — stops this compiling. The fourth, `FileTree`, is the
+        // file-tree dock's button (file-tree-browser R2), not the monitor's.
         for region in [
+            ChromeRegion::FileTree,
             ChromeRegion::NewTab,
             ChromeRegion::HideSidebar,
             ChromeRegion::Restore,
         ] {
             match region {
-                ChromeRegion::NewTab | ChromeRegion::HideSidebar | ChromeRegion::Restore => {}
+                ChromeRegion::FileTree
+                | ChromeRegion::NewTab
+                | ChromeRegion::HideSidebar
+                | ChromeRegion::Restore => {}
             }
         }
         // And the outer region enum, because an affordance could be added beside

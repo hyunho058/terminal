@@ -97,7 +97,10 @@ idle behaviour. See G1 for what the caches do and do not buy against it.
 
 - **G4** The ai-monitor is a **right-docked panel**, not an overlay: it reserves columns
   via `Renderer::right_inset` (the symmetric twin of `left_inset`), so opening it reflows the
-  terminal rather than covering it. `Grid::resize` has no rewrap, so that reflow currently
+  terminal rather than covering it. The file tree is its left-hand counterpart
+  (`specs/file-tree-browser` D14): `left_inset` is now `sidebar_band + left_dock`, the dock's
+  band sits between the tab sidebar and the grid, and opening it reflows the grid the same
+  truncating way. `Grid::resize` has no rewrap, so that reflow currently
   truncates rows wider than the narrowed grid — non-destructive reflow is specified separately
   in `specs/grid-reflow/spec.md` and is a declared dependency of the panel. The panel's list
   area is now a **scroll viewport** (`specs/ai-monitor-panel-scroll`): the six sections are
@@ -477,7 +480,9 @@ idle behaviour. See G1 for what the caches do and do not buy against it.
   it owns the keyboard — the chord closes it from either view, `Esc` closes the overview and
   returns from the detail, every other key (and IME text) is swallowed — and, through
   `input::pointer_owner`, every press, wheel and hover in the window. That makes it a thing to
-  look at, not to type beside: the sidebar stays the live surface while typing.
+  look at, not to type beside: the sidebar stays the live surface while typing. The file tree
+  (`specs/file-tree-browser` D14) is a **left** dock under it at 250, so the overview covers an
+  open tree as it covers the ai-monitor, and `Cmd+Shift+E` does nothing while it is open.
 
   A row is an **agent session**: a tab (or tmux pane) whose detected agent is any `AgentKind`
   the sidebar knows — Claude, Antigravity, Codex, Gemini or Aider (session-flow-graph R14); in

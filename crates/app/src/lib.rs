@@ -50,6 +50,7 @@ pub(crate) mod copy;
 pub(crate) mod dashboard;
 pub(crate) mod drag;
 pub(crate) mod file_doc;
+pub(crate) mod file_tree;
 pub(crate) mod flow;
 pub(crate) mod flow_telemetry;
 pub(crate) mod highlight;
@@ -76,6 +77,7 @@ pub(crate) mod tabmeta;
 pub(crate) mod tabs;
 pub(crate) mod tabsession;
 pub(crate) mod terminal_app;
+pub(crate) mod tree_view;
 pub(crate) mod viewer;
 pub(crate) mod waiting;
 
@@ -86,6 +88,12 @@ pub use drag::{is_click as release_is_click, release as release_drag, SelectionD
 /// `crates/app/tests/file_doc.rs` drives the viewer's read, layout and search
 /// (file-viewer R5, R6, R8). Exported in T1 so T3, T4 and T5 never edit this file.
 pub use file_doc::{find_matches, layout, read_document, Document, LoadError, RowMap};
+/// `crates/app/tests/tt*_tree_*.rs` drive the file tree's root, listing and names
+/// (file-tree-browser R1, R2) and build listings for its overlay's `with_lister`.
+pub use file_tree::{
+    display_name, list_dir, list_dir_with_cap, project_root, sort_entries, Entry, EntryKind,
+    Listing, READ_CAP,
+};
 /// `crates/app/tests/tt1_graph_keys.rs`, `crates/app/tests/tt3_graph_monitor.rs` and the
 /// `tt*_overview_overlay.rs` acceptance tests drive the Cmd+Shift+F overlay
 /// (session-flow-graph R1, R3; session-overview-ui R2.5, R4.5, R5, R7, R8.5, R10).
@@ -98,6 +106,8 @@ pub use highlight::{highlight_lines, language_of, view_theme};
 /// `crates/app/tests/file_click.rs` resolves and routes a ⌘-clicked path (file-viewer R2,
 /// R4).
 pub use hyperlink::{click_target, resolve_path, ClickTarget};
+/// `crates/app/tests/tt9_tree_links.rs` resolves files and folders (file-tree-browser R9).
+pub use hyperlink::{resolve_target, PathTarget};
 /// `crates/app/tests/vertical_slice.rs` types through the real encoder.
 pub use input::encode_key;
 /// `crates/app/tests/tt3_settings_chord_dispatch.rs` tests the Cmd+, chord predicate (top-settings-menu R3).
@@ -175,6 +185,8 @@ pub use tabmeta::{repo_of, RepoId};
 pub use tabs::{tab_position, Tabs};
 /// `main.rs` builds and runs the app.
 pub use terminal_app::{App, UserEvent};
+/// `crates/app/tests/tt*_tree_*.rs` drive the file tree overlay (file-tree-browser).
+pub use tree_view::FileTreeOverlay;
 /// `crates/app/tests/file_viewer.rs` drives the file viewer (file-viewer R5, R7, R8, R9).
 pub use viewer::FileViewerOverlay;
 
@@ -276,6 +288,13 @@ pub fn feature_overlays(
             let _ = p.send_event(UserEvent::OverlayPending);
         }
     });
+    // file-tree-browser D4: each open's worker wakes the loop the same way.
+    let tree_proxy = proxy.clone();
+    let tree_wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
+        if let Some(p) = tree_proxy.as_ref() {
+            let _ = p.send_event(UserEvent::OverlayPending);
+        }
+    });
     vec![
         // file-viewer: the ⌘-click file viewer. First, at 400 (D1): open, it covers the
         // whole window — the overview included — and owns every key, press, wheel and hover.
@@ -284,13 +303,20 @@ pub fn feature_overlays(
             renderer::file_view_model::FileViewHandle::new(),
         )),
         // session-overview-ui: the Cmd+Shift+F full-window Agent Monitor (overview and
-        // detail). First, at 300: open, it covers the rename field and the ai-monitor and owns
+        // detail). At 300: open, it covers the rename field and the ai-monitor and owns
         // every key (carried D5). Its digest thread wakes the loop the capture way, and it reaches the metadata worker through
         // the installed global — `None` in tests, where it builds from a stood-in snapshot.
         Box::new(flow::FlowOverlay::new(
             flow_wake,
             tabmeta::global().cloned(),
             renderer::overview_panel::OverviewHandle::new(),
+        )),
+        // file-tree-browser: the Cmd+Shift+E file tree, docked beside the sidebar (R2). At
+        // 250: under the overview, which covers it, and over the rename field. A file
+        // opened from it covers it. Its model handle is its own.
+        Box::new(tree_view::FileTreeOverlay::new(
+            tree_wake,
+            renderer::file_dock::DockHandle::new(),
         )),
         // sticky-tab-title: the Cmd+Shift+R rename field. Ahead of the ai-monitor
         // so an open field owns the keyboard (D8a.1).

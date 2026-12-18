@@ -172,6 +172,8 @@ pub enum SidebarAction {
     NewTab,
     Collapse,
     Expand,
+    /// Open or close the file-tree dock (file-tree-browser R2): the header's folder button.
+    ToggleFileTree,
     /// Open the card menu for the card at this list index (sticky-tab-title R3.3) — the
     /// hamburger was pressed. The app resolves the index to a `TabId` and decides the
     /// item set (`Reset to auto` only for a tab that has a user title, D4).
@@ -212,6 +214,7 @@ pub fn sidebar_press(
         SidebarRegion::MenuButton(i) => SidebarAction::OpenMenu(i),
         SidebarRegion::MenuItem(i) => SidebarAction::MenuItem(i),
         SidebarRegion::Chrome(ChromeRegion::NewTab) => SidebarAction::NewTab,
+        SidebarRegion::Chrome(ChromeRegion::FileTree) => SidebarAction::ToggleFileTree,
         SidebarRegion::Chrome(ChromeRegion::HideSidebar) => SidebarAction::Collapse,
         SidebarRegion::Chrome(ChromeRegion::Restore) => SidebarAction::Expand,
         SidebarRegion::GrabEdge => SidebarAction::BeginResize,
@@ -782,6 +785,14 @@ pub fn in_monitor_panel(pointer_x: f64, viewport_w: f32, right_inset: f32) -> bo
     right_inset > 0.0 && viewport_w.is_finite() && (pointer_x as f32) >= viewport_w - right_inset
 }
 
+/// Is the pointer in the file-tree dock's band, `[sidebar_band, sidebar_band + left_dock)`
+/// (file-tree-browser R2)? Always `false` while the dock is closed, so a zero-width band
+/// never claims the sidebar's edge.
+pub fn in_left_dock(pointer_x: f64, sidebar_band: f32, left_dock: f32) -> bool {
+    let x = pointer_x as f32;
+    left_dock > 0.0 && x >= sidebar_band && x < sidebar_band + left_dock
+}
+
 /// Who a press, a wheel event or a hover belongs to (session-flow-graph D6/R2) — the answer
 /// of [`pointer_owner`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -790,6 +801,8 @@ pub enum PointerOwner {
     Graph,
     /// The ai-monitor panel's band.
     Monitor,
+    /// The file-tree dock's band, beside the sidebar (file-tree-browser R2).
+    Dock,
     /// The sidebar.
     Sidebar,
     /// The terminal grid — everything nothing else claimed.
@@ -805,11 +818,21 @@ pub enum PointerOwner {
 /// monitor the user cannot see (D6 rejected hit-testing only its cards for that reason).
 /// With the graph closed this is today's order exactly — the monitor's band first, by
 /// position alone (ai-monitor D10), then the sidebar, then the grid.
-pub fn pointer_owner(graph_visible: bool, in_monitor_band: bool, in_sidebar: bool) -> PointerOwner {
+///
+/// The file-tree dock's band comes after the monitor's (file-tree-browser R2). The two never
+/// overlap, so the order between them only states that neither yields to the other.
+pub fn pointer_owner(
+    graph_visible: bool,
+    in_monitor_band: bool,
+    in_dock_band: bool,
+    in_sidebar: bool,
+) -> PointerOwner {
     if graph_visible {
         PointerOwner::Graph
     } else if in_monitor_band {
         PointerOwner::Monitor
+    } else if in_dock_band {
+        PointerOwner::Dock
     } else if in_sidebar {
         PointerOwner::Sidebar
     } else {
@@ -1163,7 +1186,7 @@ mod tests {
         for in_monitor_band in [false, true] {
             for in_sidebar in [false, true] {
                 assert_eq!(
-                    pointer_owner(true, in_monitor_band, in_sidebar),
+                    pointer_owner(true, in_monitor_band, false, in_sidebar),
                     PointerOwner::Graph,
                     "monitor {in_monitor_band}, sidebar {in_sidebar}"
                 );
@@ -1183,11 +1206,38 @@ mod tests {
         ];
         for (in_monitor_band, in_sidebar, owner) in cells {
             assert_eq!(
-                pointer_owner(false, in_monitor_band, in_sidebar),
+                pointer_owner(false, in_monitor_band, false, in_sidebar),
                 owner,
                 "monitor {in_monitor_band}, sidebar {in_sidebar}"
             );
         }
+    }
+
+    /// file-tree-browser R2: the dock's band is the dock's, after an open graph and the
+    /// monitor's band and before the sidebar and the grid.
+    #[test]
+    fn the_dock_band_comes_after_the_graph_and_the_monitor() {
+        assert_eq!(pointer_owner(true, false, true, false), PointerOwner::Graph);
+        assert_eq!(
+            pointer_owner(false, true, true, false),
+            PointerOwner::Monitor
+        );
+        assert_eq!(pointer_owner(false, false, true, true), PointerOwner::Dock);
+        assert_eq!(pointer_owner(false, false, true, false), PointerOwner::Dock);
+    }
+
+    /// file-tree-browser R2: the band is `[sidebar, sidebar + dock)`, and nothing while the
+    /// dock is closed.
+    #[test]
+    fn the_dock_band_starts_at_the_sidebar_edge() {
+        assert!(!in_left_dock(299.9, 300.0, 400.0));
+        assert!(in_left_dock(300.0, 300.0, 400.0));
+        assert!(in_left_dock(699.9, 300.0, 400.0));
+        assert!(!in_left_dock(700.0, 300.0, 400.0));
+        assert!(
+            !in_left_dock(300.0, 300.0, 0.0),
+            "a closed dock claims nothing"
+        );
     }
 
     /// `pixel_to_cell` with no panel open — the shape every pre-panel test used.
