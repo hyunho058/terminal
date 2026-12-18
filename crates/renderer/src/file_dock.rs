@@ -508,7 +508,8 @@ pub fn plan(m: &DockModel, l: &DockLayout, col: f32, theme: &DockTheme) -> DockP
         let y = track_top + (track_h - h) * first.min(max_first) as f32 / max_first as f32;
         let w = SCROLLBAR_W * s;
         let thumb = [right + (w - w * 0.8) / 2.0, y, w * 0.8, h];
-        p.shapes.extend(solid(thumb, w * 0.4, theme.scrollbar));
+        // Fully round: `rounded_box` clamps any radius to half the narrow side.
+        p.shapes.extend(solid(thumb, thumb[2], theme.scrollbar));
         p.thumb = Some(thumb);
     }
     p
@@ -1047,5 +1048,47 @@ mod tests {
             ..DockModel::default()
         };
         insta::assert_snapshot!(describe(&plan(&m, &l, 16.8, &DOCK_THEME)));
+    }
+
+    #[test]
+    fn a_long_message_is_cut_to_the_band_and_centred() {
+        let l = layout(DOUBLED);
+        let m = DockModel {
+            visible: true,
+            message: Some("x".repeat(60)),
+            ..DockModel::default()
+        };
+        let p = plan(&m, &l, 16.8, &DOCK_THEME);
+        let t = &p.texts[0];
+        // 600 / 16.8 = 35 columns, less one on each side: 32 and the ellipsis.
+        assert_eq!(t.text, format!("{}…", "x".repeat(32)));
+        assert_eq!(t.x, 40.0 + (600.0 - 33.0 * 16.8) / 2.0);
+    }
+
+    #[test]
+    fn the_thumb_is_at_least_two_rows_and_at_most_the_track() {
+        let rows = |n: f32| DockGeom {
+            h: 156.0 + 24.0 + n * 60.0,
+            ..DOUBLED
+        };
+        let mut m = model(
+            (0..10)
+                .map(|i| row(&i.to_string(), 0, DockRowKind::File))
+                .collect(),
+        );
+        m.scroll = (0, 1000);
+        // 16 rows of 1000: 960 * 16 / 1000 is under two rows, so two rows.
+        let l = layout(rows(16.0));
+        let thumb = plan(&m, &l, 16.8, &DOCK_THEME).thumb.expect("a thumb");
+        assert_eq!(thumb[3], 120.0);
+        // One row: two rows would overflow the track, so it fills it.
+        let l = layout(rows(1.0));
+        assert_eq!(l.rows, 1);
+        let thumb = plan(&m, &l, 16.8, &DOCK_THEME).thumb.expect("a thumb");
+        assert_eq!((thumb[1], thumb[3]), (156.0, 60.0));
+        // No room for a row: no thumb at all.
+        let l = layout(rows(0.5));
+        assert_eq!(l.rows, 0);
+        assert_eq!(plan(&m, &l, 16.8, &DOCK_THEME).thumb, None);
     }
 }
