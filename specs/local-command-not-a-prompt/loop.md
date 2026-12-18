@@ -1,6 +1,7 @@
 # Loop contract — local-command-not-a-prompt
 
 pre-approved-unattended-spec: yes
+gate-fingerprint: sha256:e0aad0090d0fbd0f05fe7129a7ed7f3fddbdfc18c7e301a4ec9560576f52af08
 
 ## Goal
 Verify the implementation of `specs/local-command-not-a-prompt/spec.md` against its
