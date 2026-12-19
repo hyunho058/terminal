@@ -13,6 +13,7 @@
 
 use common::config::Config;
 use renderer::sidebar_header::SidebarChromeLayer;
+use renderer::sidebar_layout::{header_h, restore_button_rect};
 use renderer::sidebar_row::{SidebarRow, TabBar, TabBarModel, TabModelHandle};
 use renderer::{Renderer, FILE_DOCK_MIN_WIDTH, MIN_TERMINAL_COLS};
 use term_core::{Color, GridSnapshot, Terminal};
@@ -75,8 +76,10 @@ fn the_sidebar_band_is_the_inset_less_the_dock() {
     // The default sidebar, 340 logical px, at 2×.
     assert_eq!(band, 680.0);
     assert_eq!((r.left_dock(), r.left_inset()), (0.0, band));
+    assert!(!r.file_dock_open());
 
     r.set_file_dock_open(true);
+    assert!(r.file_dock_open());
     assert_eq!(
         r.sidebar_band(),
         band,
@@ -86,6 +89,7 @@ fn the_sidebar_band_is_the_inset_less_the_dock() {
     assert_eq!(r.left_inset(), band + r.left_dock());
 
     r.set_file_dock_open(false);
+    assert!(!r.file_dock_open());
     assert_eq!(
         (r.sidebar_band(), r.left_dock(), r.left_inset()),
         (band, 0.0, band)
@@ -171,4 +175,73 @@ fn the_sidebar_band_is_empty_while_collapsed_with_the_dock_open_beside_it() {
 
     r.set_sidebar_collapsed(false);
     assert!(!r.sidebar_band_empty());
+}
+
+#[test]
+fn the_header_stays_put_when_the_dock_opens() {
+    // The header layer paints only the top strip, over the cards, so `LOW_Y` never sees it.
+    let _g = serial();
+    let Some(mut r) = with_sidebar(2400) else {
+        return;
+    };
+    let closed = r.capture(&blank(&r)).expect("the closed frame");
+    r.set_file_dock_open(true);
+    let open = r.capture(&blank(&r)).expect("the open frame");
+    let band = r.sidebar_band() as u32;
+    let dock_end = r.left_inset() as u32;
+    let strip = header_h(SCALE) as u32;
+    let grid = rgb(closed.pixel(1500, LOW_Y));
+
+    let ground = rgb(closed.pixel(2, 2));
+    let icons = (0..strip)
+        .flat_map(|y| (0..band).map(move |x| (x, y)))
+        .filter(|&(x, y)| rgb(closed.pixel(x, y)) != ground)
+        .count();
+    assert!(icons > 100, "the strip has icons to compare: {icons} px");
+    for y in 0..strip {
+        for x in 0..band {
+            assert_eq!(
+                rgb(open.pixel(x, y)),
+                rgb(closed.pixel(x, y)),
+                "the header moved at ({x}, {y})"
+            );
+        }
+        // Past the sidebar the dock's band begins, and no header reaches into it.
+        for x in band + 2..dock_end {
+            assert_eq!(
+                rgb(open.pixel(x, y)),
+                grid,
+                "the header spilled to ({x}, {y})"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_collapsed_sidebar_offers_its_restore_button_with_the_dock_open() {
+    // The inset is the dock's here, so a header that read it would draw as expanded, over
+    // an empty band: no restore button, and a header's height reserved above no cards.
+    let _g = serial();
+    let Some(mut r) = with_sidebar(2400) else {
+        return;
+    };
+    r.set_file_dock_open(true);
+    r.capture(&blank(&r)).expect("the expanded frame");
+    assert!(TabModelHandle::shared().with(|m| m.list_top) > 0.0);
+
+    r.set_sidebar_collapsed(true);
+    assert!(r.left_inset() > 0.0, "the dock still holds its band");
+    let f = r.capture(&blank(&r)).expect("the collapsed frame");
+    assert_eq!(TabModelHandle::shared().with(|m| m.list_top), 0.0);
+    let grid = rgb(f.pixel(1500, LOW_Y));
+    let b = restore_button_rect(SCALE);
+    let inked = (b.y as u32..(b.y + b.h) as u32)
+        .flat_map(|y| (b.x as u32..(b.x + b.w) as u32).map(move |x| (x, y)))
+        .filter(|&(x, y)| rgb(f.pixel(x, y)) != grid)
+        .count() as f32;
+    assert!(
+        inked > b.w * b.h * 0.8,
+        "the restore button fills its box: {inked} px of {}",
+        b.w * b.h
+    );
 }
