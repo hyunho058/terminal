@@ -151,7 +151,15 @@ idle behaviour. See G1 for what the caches do and do not buy against it.
   `encode_cwd` of the directory it runs in (the kernel-vs-registry cross-check in
   `tabsession::resolve_hint_cwd` is its only detector, and it only fires when a registry record
   exists); and **A2**, that a `claude` process's cwd is fixed at launch (`process.chdir()` would
-  make the directory stale with no trigger, since the pid does not change).
+  make the directory stale with no trigger, since the pid does not change). A third rides with
+  the registry read itself: **A5**, that a **parked** session is named by `parkedJobId` on the
+  interactive record and `jobId` + `kind: "bg"` on the job's own record (Claude Code 2.1.34x).
+  Parking forks the conversation into a background process with a new session id, so the
+  interactive record's `sessionId` names a log that never grows again;
+  `ai_monitor::registered_session_in` follows the job instead. If those field names move, the
+  read falls back to the stale id and the panel reads `IDLE` with no tasks while the tab is
+  busy. **"The panel is idle but the tab is working" should be read as "check
+  `~/.claude/sessions/<pid>.json` for `parkedJobId`".**
 - **G6** The CONTEXT tile's denominator is now READ rather than guessed, and the read hangs on
   one string of someone else's UI. `specs/ai-monitor-context-window` establishes that a session
   log states its context window in exactly one place — the stdout of `/context` — and nowhere as
