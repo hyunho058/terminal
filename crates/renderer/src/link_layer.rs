@@ -54,7 +54,7 @@ pub struct LinkModel {
 }
 
 /// What a lit span opens on ⌘-click (file-viewer D2, D3): a URL, as `link_at` found it,
-/// or a path token already resolved to an existing regular file.
+/// or a path token already resolved to an existing regular file or folder.
 ///
 /// Resolved at **hover**, never at release — what is underlined is what opens (hyperlinks
 /// D19/D20). It lives here rather than in the app because the renderer may depend on
@@ -69,6 +69,8 @@ pub enum LitTarget {
         line: Option<u32>,
         col: Option<u32>,
     },
+    /// A resolved folder (file-tree-browser D11). A `:LINE` suffix means nothing to it.
+    Folder(std::path::PathBuf),
 }
 
 /// One lit span and what it opens (file-viewer T3). `start`/`end` are inclusive

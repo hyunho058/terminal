@@ -13,6 +13,7 @@
 pub mod atlas;
 pub mod box_draw;
 pub mod cursor_layer;
+pub mod file_dock;
 pub mod file_view_layer;
 pub mod file_view_model;
 pub mod font_set;
@@ -149,9 +150,13 @@ pub struct FrameCtx<'a> {
     pub cell: [f32; 2],
     /// Physical px reserved above the grid (the tab bar paints this top band).
     pub top_inset: f32,
-    /// Physical px reserved left of the grid (the vertical tab sidebar paints
-    /// this left band). Grid + glyphs shift right by this.
+    /// Physical px reserved left of the grid: the vertical tab sidebar's band, then the
+    /// file-tree dock's beside it (file-tree-browser R2). Grid + glyphs shift right by
+    /// this. The sidebar's own band is `left_inset - left_dock`.
     pub left_inset: f32,
+    /// The file-tree dock's share of `left_inset`, in physical px: `0.0` while the dock is
+    /// closed (file-tree-browser R2). The dock paints `[left_inset - left_dock, left_inset)`.
+    pub left_dock: f32,
     /// Physical px reserved right of the grid (the docked ai-monitor panel paints
     /// this right band). Nothing shifts by it — the grid still starts at
     /// `left_inset` and merely ends sooner — so unlike `left_inset` it reaches no
@@ -233,6 +238,15 @@ pub struct Renderer {
     /// renderer owns this now (D4): it is derived from the sidebar config + override by
     /// `sync_left_inset`, and `set_left_inset`'s argument is ignored.
     left_inset: f32,
+    /// The sidebar's share of `left_inset`, physical px (file-tree-browser R2). Derived
+    /// by `sync_left_inset`.
+    sidebar_band: f32,
+    /// Is the file-tree dock open? A runtime fact the app sets from the overlay's
+    /// visibility, exactly as `monitor_open` is (file-tree-browser R2).
+    file_dock_open: bool,
+    /// The dock's share of `left_inset`, physical px: `0.0` while closed or when the
+    /// window is too narrow for it. Derived by `sync_left_inset`.
+    left_dock: f32,
     /// Physical px reserved right of the grid (the docked ai-monitor panel). Costs
     /// the grid columns exactly as `left_inset` does, but shifts nothing — see
     /// `grid_dims` for why that difference keeps it out of the uniforms. Derived by
@@ -528,6 +542,9 @@ impl Renderer {
             cell_size,
             top_inset: 0.0,
             left_inset: 0.0,
+            sidebar_band: 0.0,
+            file_dock_open: false,
+            left_dock: 0.0,
             right_inset: 0.0,
             sidebar_override: SidebarOverride::default(),
             ai_monitor: cfg.ai_monitor.clone(),
@@ -636,8 +653,20 @@ impl Renderer {
     /// uniforms (D4). The single site that writes the inset; called from `assemble`,
     /// `apply_config`, and the three runtime setters.
     fn sync_left_inset(&mut self) {
-        self.left_inset =
+        self.sidebar_band =
             sidebar_row::sidebar_width_px(&self.effective_sidebar(), self.scale_factor);
+        let scale = self.scale_factor as f32;
+        self.left_dock = match self.file_dock_open {
+            true => monitor_band_px(
+                FILE_DOCK_WIDTH * scale,
+                self.config.width as f32,
+                self.cell_size.0,
+                self.sidebar_band,
+                FILE_DOCK_MIN_WIDTH * scale,
+            ),
+            false => 0.0,
+        };
+        self.left_inset = self.sidebar_band + self.left_dock;
         self.write_uniforms();
         // The sidebar's band is one of the four inputs to D4's cap on the panel's band, so
         // moving it re-derives the panel's too (R4.3). One tail call rather than four
@@ -688,9 +717,46 @@ impl Renderer {
         self.sync_left_inset();
     }
 
-    /// Current left inset in physical px.
+    /// Current left inset in physical px: where the grid starts, after the sidebar and
+    /// the file-tree dock.
     pub fn left_inset(&self) -> f32 {
         self.left_inset
+    }
+
+    /// The sidebar's own band in physical px, without the file-tree dock beside it
+    /// (file-tree-browser R2). `0.0` while the sidebar is collapsed.
+    pub fn sidebar_band(&self) -> f32 {
+        self.sidebar_band
+    }
+
+    /// Whether the sidebar draws as collapsed (D5): its own band is empty. That is
+    /// [`sidebar_collapsed`](Renderer::sidebar_collapsed), and also a configured width of 0.
+    /// Not the inset, which keeps the file-tree dock's band while the sidebar is collapsed
+    /// beside it. The single source of truth, so the app stores no boolean.
+    pub fn sidebar_band_empty(&self) -> bool {
+        self.sidebar_band <= 0.0
+    }
+
+    /// The file-tree dock's band in physical px, right of the sidebar's: `0.0` while it
+    /// is closed, or while the window is too narrow to keep the terminal's
+    /// [`MIN_TERMINAL_COLS`] beside it (file-tree-browser R2).
+    pub fn left_dock(&self) -> f32 {
+        self.left_dock
+    }
+
+    /// Open or close the file-tree dock's band (file-tree-browser R2). The app calls it
+    /// whenever the tree overlay's visibility differs from [`file_dock_open`], then refits
+    /// the grid.
+    ///
+    /// [`file_dock_open`]: Renderer::file_dock_open
+    pub fn set_file_dock_open(&mut self, open: bool) {
+        self.file_dock_open = open;
+        self.sync_left_inset();
+    }
+
+    /// Whether the file-tree dock is open: the intent, which a narrow window leaves alone.
+    pub fn file_dock_open(&self) -> bool {
+        self.file_dock_open
     }
 
     /// Current right inset in physical px — the band the docked ai-monitor panel
@@ -968,8 +1034,9 @@ impl Renderer {
         // force-closes) the panel's band, and widening restores it at the intended width
         // with no keystroke (R4.4/R4.5). Both directions are *this* call — the caller
         // re-fits the grid immediately after, so a stale inset here would resize every tab
-        // to a column count the panel then paints over.
-        self.sync_right_inset();
+        // to a column count the panel then paints over. The file-tree dock is squeezed the
+        // same way, and `sync_left_inset` ends by syncing the right band.
+        self.sync_left_inset();
     }
 
     /// Number of cache **misses** so far — frames that actually re-shaped the grid.
@@ -1133,6 +1200,7 @@ impl Renderer {
                 cell,
                 top_inset: self.top_inset,
                 left_inset: self.left_inset,
+                left_dock: self.left_dock,
                 right_inset: self.right_inset,
                 format: self.config.format,
                 sidebar: &self.sidebar,
@@ -2047,6 +2115,13 @@ fn grid_dims(
 /// terminal stops being usable at all, and the terminal is the application — the panel is
 /// the accessory, so the panel is what yields.
 pub const MIN_TERMINAL_COLS: u16 = 20;
+
+/// The file-tree dock's width in logical px (file-tree-browser R2): the mock's panel.
+pub const FILE_DOCK_WIDTH: f32 = 300.0;
+
+/// Below this many logical px the dock is not drawn at all (file-tree-browser R2): a
+/// tree narrower than this shows no names.
+pub const FILE_DOCK_MIN_WIDTH: f32 = 180.0;
 
 /// The panel's requested width clamped to the design's drag band (D6). Non-finite input
 /// falls back to the minimum rather than propagating a `NaN` into the inset arithmetic,
@@ -3754,6 +3829,7 @@ mod tests {
             cell: [12.0, 24.0],
             top_inset: 0.0,
             left_inset: 0.0,
+            left_dock: 0.0,
             right_inset: 0.0,
             format: wgpu::TextureFormat::Rgba8Unorm,
             sidebar: &SidebarConfig::default(),
@@ -3827,6 +3903,7 @@ mod tests {
             cell: [cw, 24.0],
             top_inset: 0.0,
             left_inset: 0.0,
+            left_dock: 0.0,
             right_inset: 0.0,
             format: wgpu::TextureFormat::Rgba8Unorm,
             sidebar: &sidebar_cfg,

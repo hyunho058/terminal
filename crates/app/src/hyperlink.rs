@@ -42,10 +42,10 @@ use objc2_foundation::{NSString, NSURL};
 use renderer::link_layer::{LitSpan, LitTarget};
 use term_core::{link_at, path_at, GridSnapshot};
 
-/// The resolver [`HoverInput`] carries (file-viewer D2): `(token, cwd, home)` → an
-/// existing regular file. The app passes a closure over [`resolve_path`] with the real
-/// probes; tests pass stubs that count their calls.
-pub type Resolve<'a> = &'a dyn Fn(&str, Option<&Path>, Option<&Path>) -> Option<PathBuf>;
+/// The resolver [`HoverInput`] carries (file-viewer D2, file-tree-browser D11):
+/// `(token, cwd, home)` → an existing regular file or folder. The app passes
+/// [`resolve_on_disk`]; tests pass stubs that count their calls.
+pub type Resolve<'a> = &'a dyn Fn(&str, Option<&Path>, Option<&Path>) -> Option<PathTarget>;
 
 /// Everything the hover rules need to decide. Assembled by the app at each trigger.
 pub struct HoverInput<'a> {
@@ -67,7 +67,7 @@ pub struct HoverInput<'a> {
     pub cwd: Option<&'a Path>,
     /// `$HOME`, which expands a `~/` token and bounds the parent walk.
     pub home: Option<&'a Path>,
-    /// Turns a path token into an existing regular file. Called only after `link_at`
+    /// Turns a path token into an existing regular file or folder. Called only after `link_at`
     /// found no URL **and** the `(token, cwd)` cache could not answer (R3.3).
     pub resolve: Resolve<'a>,
 }
@@ -130,7 +130,7 @@ pub enum Update {
 struct Resolved {
     token: String,
     cwd: Option<PathBuf>,
-    target: Option<PathBuf>,
+    target: Option<PathTarget>,
 }
 
 /// The app-side hover state machine.
@@ -262,21 +262,22 @@ impl HoverState {
         let Some(token) = path_at(snap, col, row) else {
             return self.clear();
         };
-        match self.resolve_token(&token.path, &input, cached) {
-            Some(path) => {
-                self.lit = true;
-                Update::Set(Some(LitSpan {
-                    start: token.start,
-                    end: token.end,
-                    target: LitTarget::File {
-                        path,
-                        line: token.line,
-                        col: token.col,
-                    },
-                }))
-            }
-            None => self.clear(),
-        }
+        let target = match self.resolve_token(&token.path, &input, cached) {
+            Some(PathTarget::File(path)) => LitTarget::File {
+                path,
+                line: token.line,
+                col: token.col,
+            },
+            // A line means nothing to a folder, so it is dropped (file-tree-browser D11).
+            Some(PathTarget::Folder(path)) => LitTarget::Folder(path),
+            None => return self.clear(),
+        };
+        self.lit = true;
+        Update::Set(Some(LitSpan {
+            start: token.start,
+            end: token.end,
+            target,
+        }))
     }
 
     /// The cache check comes **before** `input.resolve`, which is what R3.3's call count
@@ -286,7 +287,7 @@ impl HoverState {
         token: &str,
         input: &HoverInput<'_>,
         cached: bool,
-    ) -> Option<PathBuf> {
+    ) -> Option<PathTarget> {
         if cached {
             if let Some(c) = &self.cache {
                 if c.token == token && c.cwd.as_deref() == input.cwd {
@@ -417,8 +418,8 @@ pub const MAX_PARENT_LEVELS: usize = 8;
 /// `is_file` and `exists` are the only filesystem access, injected so a test can count
 /// them. Each directory costs one `is_file` and, when that misses, one `exists`, so a call
 /// costs at most `2 × (MAX_PARENT_LEVELS + 1)` = 18 probes. A directory, a missing path or
-/// any other non-regular file is whatever `is_file` says it is: the app passes
-/// `metadata().is_file()`, so none of them resolve.
+/// any other non-regular file is whatever `is_file` says it is: with `metadata().is_file()`
+/// none of them resolve. [`resolve_target`] calls this a second time to find folders.
 pub fn resolve_path(
     token: &str,
     cwd: Option<&Path>,
@@ -452,8 +453,7 @@ pub fn resolve_path(
     None
 }
 
-/// The probes the app hands [`resolve_path`]: a **regular** file, following symlinks, so
-/// a directory or a device never lights (D2).
+/// The probe for a **regular** file, following symlinks, so a device never lights (D2).
 pub fn is_regular_file(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file())
 }
@@ -463,9 +463,9 @@ pub fn path_exists(p: &Path) -> bool {
     p.exists()
 }
 
-/// [`resolve_path`] with the real probes: the resolver the app puts in [`HoverInput`].
-pub fn resolve_on_disk(token: &str, cwd: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
-    resolve_path(token, cwd, home, is_regular_file, path_exists)
+/// [`resolve_target`] with the real probes: the resolver the app puts in [`HoverInput`].
+pub fn resolve_on_disk(token: &str, cwd: Option<&Path>, home: Option<&Path>) -> Option<PathTarget> {
+    resolve_target(token, cwd, home, is_regular_file, Path::is_dir, path_exists)
 }
 
 /// Where a ⌘-click on a lit span goes (file-viewer D3): the release arm matches on it.
@@ -479,6 +479,41 @@ pub enum ClickTarget {
         line: Option<u32>,
         col: Option<u32>,
     },
+    /// Send `OverlayCommand::OpenFolder` to the file tree (file-tree-browser D11).
+    Folder(PathBuf),
+}
+
+/// What a path token names on disk (file-tree-browser D11).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathTarget {
+    File(PathBuf),
+    Folder(PathBuf),
+}
+
+/// Resolve a path token to an existing file, or failing that to a folder
+/// (file-tree-browser D11).
+///
+/// Two whole [`resolve_path`] walks, files first, and not one walk that takes either: a
+/// nearer folder must not take over a token that lights a file further up. A miss costs both
+/// walks, 36 probes at most. A token made only of `/` is no folder, or every lone slash in
+/// prose would light.
+pub fn resolve_target(
+    token: &str,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+    is_file: impl Fn(&Path) -> bool,
+    is_dir: impl Fn(&Path) -> bool,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathTarget> {
+    if let Some(file) = resolve_path(token, cwd, home, is_file, &exists) {
+        return Some(PathTarget::File(file));
+    }
+    if token.bytes().all(|b| b == b'/') {
+        return None;
+    }
+    let folder = resolve_path(token, cwd, home, is_dir, &exists)?;
+    // `crates/app/` and `./crates/app` open the same tree under the same header.
+    Some(PathTarget::Folder(folder.components().collect()))
 }
 
 /// Classify what is lit (file-viewer D3, R4.1). Nothing is re-resolved: the target was
@@ -491,6 +526,7 @@ pub fn click_target(lit: &LitTarget) -> ClickTarget {
             line: *line,
             col: *col,
         },
+        LitTarget::Folder(path) => ClickTarget::Folder(path.clone()),
     }
 }
 
@@ -509,7 +545,7 @@ mod tests {
 
     /// The resolver for the URL-only tests below: no path ever resolves, so a path-shaped
     /// token beside a URL cannot light and change what they assert.
-    fn no_resolve(_: &str, _: Option<&Path>, _: Option<&Path>) -> Option<PathBuf> {
+    fn no_resolve(_: &str, _: Option<&Path>, _: Option<&Path>) -> Option<PathTarget> {
         None
     }
 
@@ -1133,7 +1169,7 @@ mod tests {
         let calls = std::cell::Cell::new(0u32);
         let finds_a = |t: &str, _: Option<&Path>, _: Option<&Path>| {
             calls.set(calls.get() + 1);
-            (t == "/tmp/a.rs").then(|| PathBuf::from(t))
+            (t == "/tmp/a.rs").then(|| PathTarget::File(t.into()))
         };
         let mut h = HoverState::default();
 
@@ -1176,7 +1212,7 @@ mod tests {
     fn r3_1_a_line_suffix_rides_on_the_lit_target() {
         let s = snap("--> src/x.rs:12:5");
         let finds = |t: &str, cwd: Option<&Path>, _: Option<&Path>| {
-            (t == "src/x.rs").then(|| cwd.unwrap_or(Path::new("/")).join(t))
+            (t == "src/x.rs").then(|| PathTarget::File(cwd.unwrap_or(Path::new("/")).join(t)))
         };
         let mut h = HoverState::default();
         let u = h.on_modifier(pinput(true, (6, 0), &s, Some(Path::new("/w")), &finds));
@@ -1222,7 +1258,7 @@ mod tests {
         let calls = std::cell::Cell::new(0u32);
         let counting = |t: &str, _: Option<&Path>, _: Option<&Path>| {
             calls.set(calls.get() + 1);
-            Some(PathBuf::from(t))
+            Some(PathTarget::File(t.into()))
         };
         let cwd = Some(Path::new("/w"));
         let mut h = HoverState::default();
@@ -1254,7 +1290,7 @@ mod tests {
         let calls = std::cell::Cell::new(0u32);
         let counting = |t: &str, _: Option<&Path>, _: Option<&Path>| {
             calls.set(calls.get() + 1);
-            Some(PathBuf::from(t))
+            Some(PathTarget::File(t.into()))
         };
         let mut h = HoverState::default();
         let s = t.snapshot();
@@ -1276,12 +1312,42 @@ mod tests {
         assert_eq!(calls.get(), 4, "a modifier edge resolves again");
     }
 
+    /// file-tree-browser R9.4: a folder lights with no line, its suffix underlined too, and
+    /// snapshot edges reuse the resolution.
+    #[test]
+    fn r9_4_a_folder_lights_and_is_cached() {
+        let mut t = Terminal::new(40, 6, Color(0xE0E0E0), Color(0x101010));
+        t.advance(b"crates/app:12");
+        let calls = std::cell::Cell::new(0u32);
+        let counting = |t: &str, cwd: Option<&Path>, _: Option<&Path>| {
+            calls.set(calls.get() + 1);
+            Some(PathTarget::Folder(cwd?.join(t)))
+        };
+        let cwd = Some(Path::new("/w"));
+        let lit = Update::Set(Some(LitSpan {
+            start: (0, 0),
+            end: (12, 0),
+            target: LitTarget::Folder("/w/crates/app".into()),
+        }));
+        let mut h = HoverState::default();
+        let s = t.snapshot();
+        h.on_modifier(pinput(true, (30, 0), &s, cwd, &counting));
+        assert_eq!(calls.get(), 0, "nothing under the pointer yet");
+        assert_eq!(h.on_pointer(pinput(true, (3, 0), &s, cwd, &counting)), lit);
+        for i in 0..3 {
+            t.advance(format!("\r\nline {i}").as_bytes());
+            let s = t.snapshot();
+            assert_eq!(h.on_snapshot(pinput(true, (3, 0), &s, cwd, &counting)), lit);
+        }
+        assert_eq!(calls.get(), 1);
+    }
+
     #[test]
     fn a_url_still_wins_over_a_path_on_the_same_cell() {
         // file-viewer constraint "URL ⌘-click is unchanged": `path_at` would take the
         // URL for a path, so the order of the two scans is the whole guarantee.
         let s = snap("HTTPS://A.COM/x.rs");
-        let always = |t: &str, _: Option<&Path>, _: Option<&Path>| Some(PathBuf::from(t));
+        let always = |t: &str, _: Option<&Path>, _: Option<&Path>| Some(PathTarget::File(t.into()));
         let mut h = HoverState::default();
         let u = h.on_modifier(pinput(true, (3, 0), &s, None, &always));
         assert_eq!(
@@ -1320,17 +1386,22 @@ mod tests {
     }
 
     #[test]
-    fn resolve_on_disk_lights_a_real_file_and_never_a_directory() {
+    fn resolve_on_disk_lights_a_real_file_and_a_real_folder() {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(
             resolve_on_disk("Cargo.toml", Some(manifest), None),
-            Some(manifest.join("Cargo.toml"))
+            Some(PathTarget::File(manifest.join("Cargo.toml")))
         );
-        assert_eq!(resolve_on_disk("src", Some(manifest), None), None);
+        assert_eq!(
+            resolve_on_disk("src", Some(manifest), None),
+            Some(PathTarget::Folder(manifest.join("src")))
+        );
+        // Neither: a device is not a regular file, and not a folder.
+        assert_eq!(resolve_on_disk("/dev/null", Some(manifest), None), None);
         // From `src/`, the parent walk finds the crate's manifest one level up.
         assert_eq!(
             resolve_on_disk("Cargo.toml", Some(&manifest.join("src")), None),
-            Some(manifest.join("Cargo.toml"))
+            Some(PathTarget::File(manifest.join("Cargo.toml")))
         );
     }
 
@@ -1357,7 +1428,7 @@ mod tests {
 
         assert_eq!(
             resolve_on_disk("stray.rs", Some(&root.join("plain/sub")), None),
-            Some(root.join("stray.rs")),
+            Some(PathTarget::File(root.join("stray.rs"))),
             "without a git root the walk reaches the file"
         );
         assert_eq!(

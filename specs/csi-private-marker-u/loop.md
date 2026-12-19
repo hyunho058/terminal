@@ -1,6 +1,7 @@
 # loop.md — Loop Contract
 
 pre-approved-unattended-spec: yes
+gate-fingerprint: sha256:847cd24f4df639a447b1147f717b2f73873aebaeed5abd109f4fc922741c671a
 
 ## Goal
 Verify that `crates/term-core/src/parser.rs::csi_dispatch` runs a plain arm only for an

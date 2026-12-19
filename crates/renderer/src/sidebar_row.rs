@@ -1383,7 +1383,7 @@ impl DrawLayer for TabBar {
 
     fn record(&mut self, ctx: &mut FrameCtx<'_>) {
         // D14/R5.9: nothing to draw for a collapsed band (inset ≤ 0) or a zero viewport.
-        let sidebar_w = ctx.left_inset; // D4 — the band width is the inset, not ctx.sidebar
+        let sidebar_w = ctx.left_inset - ctx.left_dock; // D4: the band, not ctx.sidebar
         if sidebar_w <= 0.0 || ctx.viewport[1] <= 0.0 {
             return;
         }
@@ -2506,6 +2506,7 @@ mod tests {
                 top_inset: 0.0,
                 // R5.3: a positive band width, or `record` returns before drawing anything.
                 left_inset,
+                left_dock: 0.0,
                 right_inset: 0.0,
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 sidebar: &fx.sidebar,

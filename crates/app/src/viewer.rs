@@ -1,5 +1,6 @@
 //! The file viewer overlay (`file-viewer` D1, D4, D5, D8, D9, D11): a full-window,
-//! read-only view of one file, opened by ⌘-clicking a path in the terminal.
+//! read-only view of one file, opened by ⌘-clicking a path in the terminal or from the file
+//! tree (`file-tree-browser` D9).
 //!
 //! **Shape.** Priority 400, above the overview's 300, and [`Overlay::covers_window`]: while
 //! visible it owns every key, press, wheel and hover. It is visible exactly while it holds a

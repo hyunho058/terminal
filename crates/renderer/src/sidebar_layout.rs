@@ -65,6 +65,8 @@ impl Rect {
 /// A live chrome target (D2 — no `Filter`: the filter is drawn but has no hit region).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChromeRegion {
+    /// Opens and closes the file-tree dock (file-tree-browser R2), left of the filter icon.
+    FileTree,
     NewTab,
     HideSidebar,
     Restore,
@@ -180,7 +182,7 @@ impl SidebarLayoutInput {
         open_menu: Option<OpenMenu>,
     ) -> SidebarLayoutInput {
         SidebarLayoutInput {
-            sidebar_w: ctx.left_inset,
+            sidebar_w: ctx.left_inset - ctx.left_dock,
             viewport: ctx.viewport,
             scale: ctx.scale_factor,
             row_h,
@@ -293,6 +295,7 @@ pub fn button_rect(region: ChromeRegion, inp: &SidebarLayoutInput) -> Rect {
     let x = match region {
         ChromeRegion::HideSidebar => right - bw,
         ChromeRegion::NewTab => right - 2.0 * bw - gap,
+        ChromeRegion::FileTree => right - 4.0 * bw - 3.0 * gap,
         ChromeRegion::Restore => return restore_button_rect(inp.scale),
     };
     Rect { x, y, w: bw, h: bw }
@@ -314,9 +317,10 @@ pub fn filter_icon_rect(inp: &SidebarLayoutInput) -> Rect {
 }
 
 /// The reserved, empty region left of the icons (D1). This feature draws nothing into it;
-/// it is forward-compatible with the deferred search field.
+/// it is forward-compatible with the deferred search field. It ends one gap left of the
+/// file-tree button (file-tree-browser R2), which took 36 logical px of it.
 pub fn search_slot_rect(inp: &SidebarLayoutInput) -> Rect {
-    let filter = filter_icon_rect(inp);
+    let filter = button_rect(ChromeRegion::FileTree, inp);
     let x = inp.metrics.header_pad_x;
     Rect {
         x,
@@ -562,13 +566,13 @@ pub fn chrome_hit(p: [f32; 2], inp: &SidebarLayoutInput, collapsed: bool) -> Opt
             .contains(p)
             .then_some(ChromeRegion::Restore);
     }
-    if button_rect(ChromeRegion::NewTab, inp).contains(p) {
-        return Some(ChromeRegion::NewTab);
-    }
-    if button_rect(ChromeRegion::HideSidebar, inp).contains(p) {
-        return Some(ChromeRegion::HideSidebar);
-    }
-    None
+    [
+        ChromeRegion::FileTree,
+        ChromeRegion::NewTab,
+        ChromeRegion::HideSidebar,
+    ]
+    .into_iter()
+    .find(|&region| button_rect(region, inp).contains(p))
 }
 
 /// The ordered full hit-test (D9): collapsed → outside → header (never falling through to
@@ -708,18 +712,26 @@ mod tests {
         assert_eq!(hide.y, 14.0);
         assert_eq!(newtab.y, 14.0);
         assert_eq!(filter.y, 14.0);
+        let tree = button_rect(ChromeRegion::FileTree, &inp);
+        assert_eq!(
+            tree.x,
+            filter.x - 8.0 - 28.0,
+            "file tree one gap left of filter"
+        );
+        assert_eq!(tree.y, 14.0);
     }
 
     #[test]
     fn search_slot_reserved_and_disjoint() {
-        // R1.3 / R1.4 — non-empty (≥128 logical at 260), disjoint from every icon. The
-        // 260–440 band is LOGICAL, so the physical width is logical × scale.
+        // R1.3 / R1.4 — non-empty, disjoint from every icon. The 260–440 band is LOGICAL,
+        // so the physical width is logical × scale. The floor was 128 logical at 260 until
+        // the file-tree button (file-tree-browser R2) took 36 of it.
         for logical_w in [260.0_f32, 300.0, 340.0, 440.0] {
             for scale in [1.0_f64, 2.0] {
                 let inp = input(logical_w * scale as f32, 900.0, scale, 3);
                 let slot = search_slot_rect(&inp);
                 assert!(
-                    slot.w >= 128.0 * scale as f32,
+                    slot.w >= 92.0 * scale as f32,
                     "slot {} at logical w={logical_w}, scale={scale}",
                     slot.w
                 );
@@ -727,6 +739,7 @@ mod tests {
                     button_rect(ChromeRegion::HideSidebar, &inp),
                     button_rect(ChromeRegion::NewTab, &inp),
                     filter_icon_rect(&inp),
+                    button_rect(ChromeRegion::FileTree, &inp),
                 ] {
                     assert!(
                         slot.x + slot.w <= icon.x + 0.01,
@@ -750,7 +763,11 @@ mod tests {
         // R6.1 — the centre of each live region resolves to that region.
         for scale in [1.0_f64, 2.0] {
             let inp = input(340.0, 900.0, scale, 5);
-            for region in [ChromeRegion::NewTab, ChromeRegion::HideSidebar] {
+            for region in [
+                ChromeRegion::FileTree,
+                ChromeRegion::NewTab,
+                ChromeRegion::HideSidebar,
+            ] {
                 let r = button_rect(region, &inp);
                 let c = [r.x + r.w / 2.0, r.y + r.h / 2.0];
                 assert_eq!(chrome_hit(c, &inp, false), Some(region));

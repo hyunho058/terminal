@@ -17,7 +17,7 @@ fn r2_1_an_open_graph_owns_the_pointer_wherever_it_lands() {
     for in_monitor_band in [false, true] {
         for in_sidebar in [false, true] {
             assert_eq!(
-                pointer_owner(true, in_monitor_band, in_sidebar),
+                pointer_owner(true, in_monitor_band, false, in_sidebar),
                 PointerOwner::Graph,
                 "in_monitor_band {in_monitor_band}, in_sidebar {in_sidebar}"
             );
@@ -36,7 +36,7 @@ fn r2_2_a_closed_graph_routes_monitor_then_sidebar_then_grid() {
     ];
     for (in_monitor_band, in_sidebar, owner) in cases {
         assert_eq!(
-            pointer_owner(false, in_monitor_band, in_sidebar),
+            pointer_owner(false, in_monitor_band, false, in_sidebar),
             owner,
             "in_monitor_band {in_monitor_band}, in_sidebar {in_sidebar}"
         );

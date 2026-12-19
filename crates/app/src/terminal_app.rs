@@ -297,6 +297,8 @@ struct Running {
     /// While this is `Some`, the resize owns the pointer: `CursorMoved` drives the width
     /// and skips hover resolution, and `CursorLeft` does not end the gesture.
     resize_drag: Option<ResizeDrag>,
+    /// The dock's band and folder as last sent to the tree (file-tree-browser R2, D18).
+    dock: crate::tree_view::DockSync,
     /// Where the sidebar size is persisted (tab-resize D2). `None` when the platform gave
     /// us no config directory — the session then works normally but does not remember.
     config_path: Option<PathBuf>,
@@ -551,6 +553,7 @@ impl App {
             mouse_reported: None,
             cursor_icon: CursorIcon::Default,
             resize_drag: None,
+            dock: crate::tree_view::DockSync::default(),
             config_path,
             written_sidebar: Vec::new(),
             written_monitor: Vec::new(),
@@ -909,9 +912,10 @@ impl Running {
     /// handler writes today, but one that did would be sending the user's bytes, and must
     /// snap a scrolled-back viewport like any other input.
     ///
-    /// `covering` picks the route (session-flow-graph D6): `true` offers the press to the
-    /// open window-covering graph only, `false` to the visible band overlays.
-    fn press_overlays(&mut self, p: [f32; 2], covering: bool) -> (Handled, Vec<AppRequest>) {
+    /// `owner` picks the route (session-flow-graph D6, file-tree-browser R2): the open
+    /// window-covering graph only, the file-tree dock only, or the other visible band
+    /// overlays.
+    fn press_overlays(&mut self, p: [f32; 2], owner: PointerOwner) -> (Handled, Vec<AppRequest>) {
         let active = self.tabs.active_index();
         let count = self.tabs.len();
         let cwd = self.tabs.active_cwd(&self.tabmeta_snapshot);
@@ -921,11 +925,7 @@ impl Running {
         let mut ctx = AppCtx::new(&mut probe, count, active, cwd)
             .with_active_tab(active_tab, None)
             .with_shell_pid(shell_pid);
-        let handled = if covering {
-            self.overlays.press_covering(p, &mut ctx)
-        } else {
-            self.overlays.press(p, &mut ctx)
-        };
+        let handled = self.overlays.press_owned(owner, p, &mut ctx);
         let requests = ctx.take_requests();
         if probe.wrote() {
             self.snap_active_after_input();
@@ -948,12 +948,22 @@ impl Running {
             self.viewport_w(),
             self.renderer.right_inset(),
         );
-        let in_sidebar =
-            sidebar_layout::hit_test(p, self.scroll, &self.sidebar_input(), self.collapsed())
-                .is_some();
+        let in_dock = input::in_left_dock(
+            self.last_cursor.0,
+            self.renderer.sidebar_band(),
+            self.renderer.left_dock(),
+        );
+        let in_sidebar = sidebar_layout::hit_test(
+            p,
+            self.scroll,
+            &self.sidebar_input(),
+            self.renderer.sidebar_band_empty(),
+        )
+        .is_some();
         input::pointer_owner(
             self.overlays.covering_visible(),
             in_monitor_band,
+            in_dock,
             in_sidebar,
         )
     }
@@ -1024,6 +1034,18 @@ impl Running {
                 AppRequest::CopyToClipboard(text) => {
                     // session-overview-ui D22 — the detail's `Copy resume cmd`.
                     crate::copy::write_clipboard_string(&text);
+                }
+                AppRequest::OpenFile(path) => {
+                    // file-tree-browser D9 — a file opened from the tree, sized to the
+                    // window now, exactly as a ⌘-clicked path is.
+                    let cells = self.window_cells();
+                    self.overlays.command(&OverlayCommand::OpenFile {
+                        path,
+                        line: None,
+                        col: None,
+                        cells,
+                    });
+                    self.redraw();
                 }
             }
         }
@@ -1393,7 +1415,7 @@ impl Running {
     /// no app-side geometry (SD2/D3). `sidebar_w` is read **live** so a post-toggle build
     /// sees the new width; `row_h` comes from `sidebar_row::layout`, never a local formula.
     fn sidebar_input(&self) -> SidebarLayoutInput {
-        let sidebar_w = self.renderer.left_inset();
+        let sidebar_w = self.renderer.sidebar_band();
         let size = self.window.inner_size();
         let viewport = [size.width as f32, size.height as f32];
         let scale = self.renderer.scale_factor();
@@ -1425,12 +1447,6 @@ impl Running {
             // the app owns the decision, the renderer lays it out and hit-tests it.
             open_menu: self.tab_model.open_menu(),
         }
-    }
-
-    /// Whether the sidebar is collapsed — the renderer's inset is the single source of
-    /// truth (D5), so the app stores no boolean.
-    fn collapsed(&self) -> bool {
-        self.renderer.left_inset() <= 0.0
     }
 
     /// Publish the scroll offset (and the header height) to the row layer so the drawn
@@ -1718,8 +1734,8 @@ impl Running {
         )
     }
 
-    /// Tell the overlays the window's cell grid (file-viewer D5). Called from **every**
-    /// place the viewport or the cell size changes — `Resized`, `ScaleFactorChanged`, a
+    /// Tell the overlays the window's cell grid (file-viewer D5). Called at launch and from
+    /// **every** place the viewport or the cell size changes — `Resized`, `ScaleFactorChanged`, a
     /// font chord and a config reload — so an open viewer re-wraps and a later open starts
     /// from the current size.
     fn send_window_cells(&mut self) {
@@ -1740,7 +1756,7 @@ impl Running {
     /// gesture.
     fn begin_resize(&mut self, edge: ResizeEdge) {
         let edge_x = match edge {
-            ResizeEdge::Sidebar => self.renderer.left_inset(),
+            ResizeEdge::Sidebar => self.renderer.sidebar_band(),
             ResizeEdge::Monitor => {
                 input::monitor_edge_x(self.viewport_w(), self.renderer.right_inset())
             }
@@ -1834,7 +1850,7 @@ impl Running {
 
         // Collapse / re-expand mid-gesture on the RAW width (D12/R4.4), before applying
         // the clamped one — the mode change is what makes the width meaningful.
-        let collapsed = self.collapsed();
+        let collapsed = self.renderer.sidebar_band_empty();
         let next = input::next_collapsed(raw, collapsed);
         if next != collapsed {
             self.renderer.set_sidebar_collapsed(next);
@@ -1879,7 +1895,7 @@ impl Running {
     /// button edge) and the resolved card index to the row layer (region-debounced).
     fn refresh_hover(&mut self) {
         let inp = self.sidebar_input();
-        let collapsed = self.collapsed();
+        let collapsed = self.renderer.sidebar_band_empty();
         self.chrome_handle
             .set_cursor(Some([self.last_cursor.0 as f32, self.last_cursor.1 as f32]));
         // ONE hit_test feeds every hover output (D8, extended by tab-resize D11/R2.3):
@@ -2426,7 +2442,7 @@ impl Running {
         // restart-as-escape-hatch, and D12 makes an accidental collapse a one-flick
         // gesture, so a hidden sidebar must be reachable without hunting for a 28px button.
         if is_sidebar_toggle_chord(&input.key, &input.mods) {
-            let collapsed = self.collapsed();
+            let collapsed = self.renderer.sidebar_band_empty();
             self.toggle_sidebar(!collapsed); // persists, like every other entry point
             return true;
         }
@@ -2865,11 +2881,24 @@ impl ApplicationHandler<UserEvent> for App {
                 let owner = inner.pointer_owner();
 
                 if button == MouseButton::Left {
+                    // The file-tree dock takes the keyboard on a press in its band and gives it
+                    // back on any other (file-tree-browser R2). Its band is its own: a press
+                    // there acts on the tree and on nothing under it.
+                    if owner == PointerOwner::Dock {
+                        let (_, requests) = inner.press_overlays(p, PointerOwner::Dock);
+                        if !inner.apply_requests(requests) {
+                            event_loop.exit();
+                            return;
+                        }
+                        inner.window.request_redraw();
+                        return;
+                    }
+                    inner.overlays.press_elsewhere();
                     // An open session-flow graph takes the press before every other handler, and
                     // keeps it whether or not it lands on a card (session-flow-graph D6/R2.3): a
                     // press falling through would start a selection under a covered screen.
                     if owner == PointerOwner::Graph {
-                        let (_, requests) = inner.press_overlays(p, true);
+                        let (_, requests) = inner.press_overlays(p, PointerOwner::Graph);
                         if !inner.apply_requests(requests) {
                             event_loop.exit();
                             return;
@@ -2882,7 +2911,7 @@ impl ApplicationHandler<UserEvent> for App {
                     // its columns rather than covering them, so a press inside its band was
                     // never the grid's to begin with.
                     if owner == PointerOwner::Monitor {
-                        let (handled, requests) = inner.press_overlays(p, false);
+                        let (handled, requests) = inner.press_overlays(p, PointerOwner::Monitor);
                         // What the press asked for — a graph card's `ActivateTab` (session-flow-
                         // graph D7) — is applied before anything else runs, so it is never
                         // dropped, consumed or not.
@@ -2901,7 +2930,7 @@ impl ApplicationHandler<UserEvent> for App {
                     // app performs no geometry (SD2). Cards + new-tab route through the same
                     // path as chords (D2); hide/restore toggle; inert regions are swallowed.
                     let inp = inner.sidebar_input();
-                    let collapsed = inner.collapsed();
+                    let collapsed = inner.renderer.sidebar_band_empty();
                     let action = sidebar_press(inner.last_cursor, &inp, inner.scroll, collapsed);
                     // Every press disarms the link gesture first (hyperlinks D22); only
                     // the grid fallthrough below re-arms it. A ⌘-click the sidebar claims
@@ -2959,6 +2988,13 @@ impl ApplicationHandler<UserEvent> for App {
                                 }
                             }
                             SidebarAction::Collapse => inner.toggle_sidebar(true),
+                            SidebarAction::ToggleFileTree => {
+                                let cwd = inner.tabs.active_cwd(&inner.tabmeta_snapshot);
+                                inner
+                                    .overlays
+                                    .command(&OverlayCommand::ToggleFileTree { cwd });
+                                inner.window.request_redraw();
+                            }
                             SidebarAction::Expand => inner.toggle_sidebar(false),
                             SidebarAction::OpenMenu(i) => inner.open_card_menu(i),
                             SidebarAction::MenuItem(i) => {
@@ -3162,6 +3198,11 @@ impl ApplicationHandler<UserEvent> for App {
                             });
                             inner.redraw();
                         }
+                        // A folder goes to the file tree (file-tree-browser D11).
+                        ClickTarget::Folder(path) => {
+                            inner.overlays.command(&OverlayCommand::OpenFolder { path });
+                            inner.redraw();
+                        }
                     }
                 }
             }
@@ -3172,7 +3213,7 @@ impl ApplicationHandler<UserEvent> for App {
                     MouseScrollDelta::PixelDelta(p) => WheelDelta::Pixels(p.y as f32),
                 };
                 let inp = inner.sidebar_input();
-                let collapsed = inner.collapsed();
+                let collapsed = inner.renderer.sidebar_band_empty();
                 // ONE ordered hit-test owns the routing (terminal-scroll D1). `None` is
                 // the grid — which deliberately includes the band above `top_inset`
                 // (`cursor_cell` would reject it, making a visible strip inert for no
@@ -3193,6 +3234,12 @@ impl ApplicationHandler<UserEvent> for App {
                 // at the panel's two ends. `Passthrough` is the panel declining — it is at
                 // that end and the gesture pushes further into it — so the event falls
                 // through to the grid below.
+                } else if owner == PointerOwner::Dock {
+                    // The dock's band is its own (file-tree-browser R2): at an end of the
+                    // tree the notch goes nowhere, never to the grid beside it.
+                    if inner.overlays.wheel_dock(wd, cell_h) == Handled::Consumed {
+                        inner.window.request_redraw();
+                    }
                 } else if owner == PointerOwner::Monitor
                     && inner.overlays.wheel(wd, cell_h) == Handled::Consumed
                 {
@@ -3332,6 +3379,23 @@ impl ApplicationHandler<UserEvent> for App {
             }
 
             WindowEvent::RedrawRequested => {
+                // The file-tree dock, kept in step before anything is drawn
+                // (`DockSync::sync`, where the decisions are tested).
+                let window_h = inner.window.inner_size().height as f32;
+                let id = inner.tabs.active().id;
+                let cwd = inner
+                    .tabmeta_snapshot
+                    .get(id)
+                    .and_then(|m| m.cwd.as_deref());
+                let dock = inner
+                    .dock
+                    .sync(&mut inner.renderer, &mut inner.overlays, window_h, cwd);
+                if dock.refit {
+                    crate::settings::refit(&inner.renderer, &mut inner.tabs);
+                }
+                if dock.redraw {
+                    inner.redraw();
+                }
                 // Re-clone the grid only on a real content change (D7). On an idle
                 // continuous frame `snapshot_dirty` is false, so we reuse the cached
                 // snapshot — the renderer then sees an equal snapshot and skips the
@@ -3977,6 +4041,88 @@ mod tests {
             &model,
             &[(TabId(1), true, Some(Question))]
         ));
+    }
+
+    #[test]
+    fn the_file_tree_dock_is_wired_where_no_test_can_call() {
+        // file-tree-browser R2 / D9 / D18 — the joins inside `window_event` and `Running`,
+        // which need a window and so are reachable by no test, the precedent of
+        // `the_dialog_level_is_wired_where_no_test_can_call`. The decisions behind them are
+        // tested where they live: `OverlayHost::press_owned` and `wheel_dock` (seam.rs),
+        // `DockSync::sync` (tree_view.rs), `Renderer::sidebar_band_empty`. Comments and all
+        // whitespace are stripped, so a join cannot survive as prose or by reformatting.
+        let src = include_str!("terminal_app.rs");
+        let (production, _) = src
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("terminal_app.rs has a test module to split on");
+        let code: String = production
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(l))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .split_whitespace()
+            .collect();
+        let flat = |s: &str| s.split_whitespace().collect::<String>();
+        // The arm that starts with `head`, up to the next `WindowEvent::` arm.
+        let arm = |head: &str| -> String {
+            let rest = code
+                .split_once(&flat(head))
+                .unwrap_or_else(|| panic!("{head} exists"))
+                .1;
+            rest.split_once("WindowEvent::")
+                .map_or(rest, |(a, _)| a)
+                .to_owned()
+        };
+
+        let press =
+            arm("WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => {");
+        for join in [
+            // A press in the dock's band is the dock's alone, and applies what it asked for.
+            "if owner == PointerOwner::Dock { let (_, requests) = \
+             inner.press_overlays(p, PointerOwner::Dock); if !inner.apply_requests(requests) \
+             { event_loop.exit(); return; } inner.window.request_redraw(); return; } \
+             inner.overlays.press_elsewhere();",
+            "if owner == PointerOwner::Graph { let (_, requests) = \
+             inner.press_overlays(p, PointerOwner::Graph);",
+            "if owner == PointerOwner::Monitor { let (handled, requests) = \
+             inner.press_overlays(p, PointerOwner::Monitor);",
+        ] {
+            assert!(press.contains(&flat(join)), "the press arm lost `{join}`");
+        }
+        let wheel = arm("WindowEvent::MouseWheel { delta, .. } => {");
+        let join = "} else if owner == PointerOwner::Dock { if inner.overlays.wheel_dock(wd, \
+                    cell_h) == Handled::Consumed { inner.window.request_redraw(); }";
+        assert!(wheel.contains(&flat(join)), "the wheel arm lost `{join}`");
+        let frame = arm("WindowEvent::RedrawRequested => {");
+        let join = "let dock = inner.dock.sync(&mut inner.renderer, &mut inner.overlays, \
+                    window_h, cwd); if dock.refit { crate::settings::refit(&inner.renderer, \
+                    &mut inner.tabs); } if dock.redraw { inner.redraw(); }";
+        assert!(frame.contains(&flat(join)), "the frame lost `{join}`");
+
+        for (sig, join) in [
+            (
+                "fn press_overlays(",
+                "let handled = self.overlays.press_owned(owner, p, &mut ctx);",
+            ),
+            (
+                "fn apply_requests(",
+                "AppRequest::OpenFile(path) => { let cells = self.window_cells(); \
+                 self.overlays.command(&OverlayCommand::OpenFile { path, line: None, col: \
+                 None, cells, }); self.redraw(); }",
+            ),
+            (
+                "fn begin_resize(",
+                "ResizeEdge::Sidebar => self.renderer.sidebar_band(),",
+            ),
+        ] {
+            let body = code
+                .split_once(&flat(sig))
+                .unwrap_or_else(|| panic!("{sig} exists"))
+                .1
+                .split_once("fn")
+                .map_or("", |(a, _)| a);
+            assert!(body.contains(&flat(join)), "{sig} lost `{join}`");
+        }
     }
 
     #[test]

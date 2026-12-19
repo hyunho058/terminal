@@ -2129,6 +2129,9 @@ mod tests {
         // tmux-pane-cwd: the pane died between the re-root and the cwd read. The card must
         // degrade to the tab shell's own cwd and agent, not go blank — and no longer claim the
         // client it re-rooted through.
+        // A Claude agent with a start time reads the session registry, which bumps
+        // `probe::SESSION_REG`; without the lock this lands inside a cost test's window.
+        let _g = super::super::probe::serial();
         let (projects, sessions) = fixture_roots("dead-pane");
         let mut d = deriver_at(projects, sessions);
         with_fake_tree(&mut d);
@@ -2156,6 +2159,9 @@ mod tests {
         // session-flow-viewer D9: while the graph is wanted, a tab behind a tmux client
         // publishes every pane of the client's window — the active one carrying the tab's own
         // derivation, the rest derived on their own shells.
+        // A Claude agent with a start time reads the session registry, which bumps
+        // `probe::SESSION_REG`; without the lock this lands inside a cost test's window.
+        let _g = super::super::probe::serial();
         let (projects, sessions) = fixture_roots("pane-pass");
         let mut d = deriver_at(projects, sessions);
         with_fake_tree(&mut d);

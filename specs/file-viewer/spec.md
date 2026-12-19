@@ -152,6 +152,8 @@ a message in the viewer and never crashes (inferred, confirmed).
 
 ### D2: ⌘-hover lights a path token only when it resolves to an existing regular file
 - **Status**: resolved (user: "Only existing files"; parent-directory fallback, 2026-12-01)
+- **Amended by**: `specs/file-tree-browser` D11 — a token that names no file but an existing
+  folder lights too, and opens the file tree. Every token that lit a file still does.
 - **Rationale**:
   - **Tokenizer** (term-core, pure, no filesystem). `term_core::path_at(snap, col, row) ->
     Option<PathSpan>` works over the same soft-wrapped run as `link_at` (`wrap_run`).
@@ -273,6 +275,8 @@ a message in the viewer and never crashes (inferred, confirmed).
 
 ### D5: Soft-wrapped layout with a gutter, a header and an optional search bar
 - **Status**: resolved (user: soft-wrap); layout assumed
+- **Amended by**: `specs/file-tree-browser` D9 — `WindowCells` now reaches every overlay,
+  because the file tree needs it too, and it is also sent once at launch.
 - **Rationale**:
   - **Grid.** The viewer uses the **terminal's** font, atlas and cell size, so it reads
     like the terminal. Its grid covers the whole window:
