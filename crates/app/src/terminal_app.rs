@@ -4114,6 +4114,22 @@ mod tests {
                 "fn begin_resize(",
                 "ResizeEdge::Sidebar => self.renderer.sidebar_band(),",
             ),
+            // Collapsed is read from the sidebar's own band, never the inset, which an open
+            // dock keeps above zero.
+            (
+                "fn drive_sidebar_resize(",
+                "let collapsed = self.renderer.sidebar_band_empty(); \
+                 let next = input::next_collapsed(raw, collapsed);",
+            ),
+            (
+                "fn refresh_hover(",
+                "let collapsed = self.renderer.sidebar_band_empty();",
+            ),
+            (
+                "fn on_key(",
+                "let collapsed = self.renderer.sidebar_band_empty(); \
+                 self.toggle_sidebar(!collapsed);",
+            ),
         ] {
             let body = code
                 .split_once(&flat(sig))
