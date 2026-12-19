@@ -615,6 +615,23 @@ impl OverlayHost {
         Handled::Passthrough
     }
 
+    /// Offer a left press to the overlays `owner` names (session-flow-graph D6,
+    /// file-tree-browser R2): the window-covering graph only, the dock only, or the other
+    /// visible overlays. The one place a press's route is decided, so the event loop,
+    /// which no test can drive, only hands over the owner.
+    pub fn press_owned(
+        &mut self,
+        owner: crate::input::PointerOwner,
+        point: [f32; 2],
+        ctx: &mut AppCtx,
+    ) -> Handled {
+        match owner {
+            crate::input::PointerOwner::Graph => self.press_covering(point, ctx),
+            crate::input::PointerOwner::Dock => self.press_dock(point, ctx),
+            _ => self.press(point, ctx),
+        }
+    }
+
     /// A left press landed anywhere but the dock (file-tree-browser R2): every visible
     /// overlay hears it, and the dock gives the keyboard back.
     pub fn press_elsewhere(&mut self) {
@@ -1193,6 +1210,7 @@ mod tests {
         );
     }
     use super::*;
+    use crate::input::PointerOwner;
     use winit::keyboard::{Key, ModifiersState, NamedKey};
 
     fn key(text: &str) -> KeyInput {
@@ -1704,14 +1722,24 @@ mod tests {
     struct Presses {
         vis: bool,
         covers: bool,
+        docks: bool,
+        consumes: bool,
         pressed: std::rc::Rc<std::cell::Cell<usize>>,
         hovers: std::rc::Rc<std::cell::RefCell<Vec<Option<[f32; 2]>>>>,
     }
     impl Presses {
+        fn answer(&self) -> Handled {
+            match self.consumes {
+                true => Handled::Consumed,
+                false => Handled::Passthrough,
+            }
+        }
         fn new(vis: bool, pressed: &std::rc::Rc<std::cell::Cell<usize>>) -> Self {
             Presses {
                 vis,
                 covers: false,
+                docks: false,
+                consumes: true,
                 pressed: pressed.clone(),
                 hovers: Default::default(),
             }
@@ -1727,17 +1755,20 @@ mod tests {
         fn covers_window(&self) -> bool {
             self.covers
         }
+        fn docks_left(&self) -> bool {
+            self.docks
+        }
         fn on_key(&mut self, _: &KeyInput, _: &mut AppCtx) -> Handled {
             Handled::Passthrough
         }
         fn on_press(&mut self, _point: [f32; 2], ctx: &mut AppCtx) -> Handled {
             self.pressed.set(self.pressed.get() + 1);
             ctx.activate_tab(TabId(3));
-            Handled::Consumed
+            self.answer()
         }
         fn on_wheel(&mut self, _: crate::input::WheelDelta, _: f32) -> Handled {
             self.pressed.set(self.pressed.get() + 1);
-            Handled::Consumed
+            self.answer()
         }
         fn on_hover(&mut self, point: Option<[f32; 2]>) {
             self.hovers.borrow_mut().push(point);
@@ -1956,5 +1987,83 @@ mod tests {
             "a hidden covering overlay heard it"
         );
         assert!(band.borrow().is_empty(), "a band overlay heard it");
+    }
+
+    fn counter() -> std::rc::Rc<std::cell::Cell<usize>> {
+        std::rc::Rc::new(std::cell::Cell::new(0))
+    }
+
+    #[test]
+    fn each_owner_routes_a_press_to_its_own_overlays() {
+        // session-flow-graph D6, file-tree-browser R2. The band overlay is registered
+        // first, so a route that fell back to `press` would reach it before the others.
+        let (band, dock, graph) = (counter(), counter(), counter());
+        let mut host = OverlayHost::default();
+        host.register(Box::new(Presses::new(true, &band)));
+        let mut d = Presses::new(true, &dock);
+        d.docks = true;
+        host.register(Box::new(d));
+        let mut g = Presses::new(true, &graph);
+        g.covers = true;
+        host.register(Box::new(g));
+        let mut sink = Vec::new();
+        let mut ctx = AppCtx::new(&mut sink, 1, 0, None);
+        let counts = || (band.get(), dock.get(), graph.get());
+
+        assert_eq!(
+            host.press_owned(PointerOwner::Dock, [1.0, 1.0], &mut ctx),
+            Handled::Consumed
+        );
+        assert_eq!(counts(), (0, 1, 0), "the dock's band is the dock's");
+        assert_eq!(
+            host.press_owned(PointerOwner::Graph, [1.0, 1.0], &mut ctx),
+            Handled::Consumed
+        );
+        assert_eq!(counts(), (0, 1, 1), "the graph covers everything");
+        assert_eq!(
+            host.press_owned(PointerOwner::Monitor, [1.0, 1.0], &mut ctx),
+            Handled::Consumed
+        );
+        assert_eq!(counts(), (1, 1, 1), "the rest go to the band overlays");
+    }
+
+    #[test]
+    fn the_dock_wheel_reaches_only_a_visible_dock_and_reports_its_answer() {
+        let wheel =
+            |host: &mut OverlayHost| host.wheel_dock(crate::input::WheelDelta::Lines(1.0), 10.0);
+        let dock_of = |vis: bool, consumes: bool, n: &std::rc::Rc<std::cell::Cell<usize>>| {
+            let mut d = Presses::new(vis, n);
+            d.docks = true;
+            d.consumes = consumes;
+            Box::new(d)
+        };
+
+        // No dock: a visible band overlay that would take it is not offered it.
+        let band = counter();
+        let mut host = OverlayHost::default();
+        host.register(Box::new(Presses::new(true, &band)));
+        assert_eq!(wheel(&mut host), Handled::Passthrough);
+        assert_eq!(band.get(), 0);
+
+        // A closed dock is not offered it either.
+        let closed = counter();
+        let mut host = OverlayHost::default();
+        host.register(dock_of(false, true, &closed));
+        assert_eq!(wheel(&mut host), Handled::Passthrough);
+        assert_eq!(closed.get(), 0);
+
+        // An open dock at an end of its list declines, and that is the answer.
+        let at_end = counter();
+        let mut host = OverlayHost::default();
+        host.register(dock_of(true, false, &at_end));
+        assert_eq!(wheel(&mut host), Handled::Passthrough);
+        assert_eq!(at_end.get(), 1);
+
+        // An open dock that scrolls takes it.
+        let open = counter();
+        let mut host = OverlayHost::default();
+        host.register(dock_of(true, true, &open));
+        assert_eq!(wheel(&mut host), Handled::Consumed);
+        assert_eq!(open.get(), 1);
     }
 }

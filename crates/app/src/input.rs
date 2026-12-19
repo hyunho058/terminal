@@ -786,11 +786,12 @@ pub fn in_monitor_panel(pointer_x: f64, viewport_w: f32, right_inset: f32) -> bo
 }
 
 /// Is the pointer in the file-tree dock's band, `[sidebar_band, sidebar_band + left_dock)`
-/// (file-tree-browser R2)? Always `false` while the dock is closed, so a zero-width band
-/// never claims the sidebar's edge.
+/// (file-tree-browser R2)? Always `false` while the dock is closed: the interval is empty
+/// when `left_dock` is 0 (or less), so a zero-width band never claims the sidebar's edge
+/// and needs no guard of its own.
 pub fn in_left_dock(pointer_x: f64, sidebar_band: f32, left_dock: f32) -> bool {
     let x = pointer_x as f32;
-    left_dock > 0.0 && x >= sidebar_band && x < sidebar_band + left_dock
+    x >= sidebar_band && x < sidebar_band + left_dock
 }
 
 /// Who a press, a wheel event or a hover belongs to (session-flow-graph D6/R2) — the answer

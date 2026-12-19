@@ -414,7 +414,6 @@ enum Stage {
     Tree(Tree),
 }
 
-/// One open: its worker's two ends and what has arrived.
 /// Whether the app should tell the open dock that the active tab's folder moved (D18).
 ///
 /// `last` is the folder the dock last stood for, kept by the app; `now` is the active tab's
@@ -439,6 +438,66 @@ pub(crate) fn follow_cwd(
     (!first).then(|| now.to_path_buf())
 }
 
+/// What the app keeps between frames to keep the dock in step (file-tree-browser R2, D18):
+/// the band and the folder it last told the tree about.
+#[derive(Debug, Default)]
+pub struct DockSync {
+    geom: Option<DockGeom>,
+    cwd: Option<PathBuf>,
+}
+
+/// What one frame's [`DockSync::sync`] asks of the app.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DockSyncOutcome {
+    /// The grid's size moved: refit every tab.
+    pub refit: bool,
+    /// Something on screen moved: mark the frame dirty.
+    pub redraw: bool,
+}
+
+impl DockSync {
+    /// Keep the dock's band in step with the tree, at the top of every frame: reserve it
+    /// while the tree is showing, tell the tree where its band is whenever that moves, and
+    /// tell the open tree when the active tab's folder moves (D18). `window_h` is the
+    /// framebuffer's height; `cwd` is the active tab's folder as last **published**, never
+    /// a pid lookup, because this runs every frame.
+    ///
+    /// Every way of opening or closing the tree, and every resize, sidebar drag or
+    /// collapse that moves the band, reaches the tree here before the frame is drawn.
+    pub fn sync(
+        &mut self,
+        renderer: &mut renderer::Renderer,
+        overlays: &mut crate::seam::OverlayHost,
+        window_h: f32,
+        cwd: Option<&Path>,
+    ) -> DockSyncOutcome {
+        let mut out = DockSyncOutcome::default();
+        let want = overlays.left_dock_visible();
+        if want != renderer.file_dock_open() {
+            let before = renderer.grid_size();
+            renderer.set_file_dock_open(want);
+            out.refit = input::needs_refit(before, renderer.grid_size());
+            out.redraw = true;
+        }
+        let geom = DockGeom {
+            x: renderer.sidebar_band(),
+            w: renderer.left_dock(),
+            h: window_h,
+            scale: renderer.scale_factor() as f32,
+        };
+        if geom.w > 0.0 && self.geom != Some(geom) {
+            self.geom = Some(geom);
+            overlays.command(&OverlayCommand::DockGeometry(geom));
+        }
+        if let Some(cwd) = follow_cwd(&mut self.cwd, want, cwd) {
+            overlays.command(&OverlayCommand::FollowCwd(cwd));
+            out.redraw = true;
+        }
+        out
+    }
+}
+
+/// One open: its worker's two ends and what has arrived.
 struct View {
     /// What a failure before the root is known is about. `None` with no cwd and no home.
     subject: Option<PathBuf>,
@@ -1157,6 +1216,118 @@ mod tests {
     }
 
     /// R8.5: the thread that cannot start is reported, about the folder that was asked for.
+    /// A dock that records every command it hears; `open` says whether it is showing.
+    struct Recorder {
+        open: std::rc::Rc<std::cell::Cell<bool>>,
+        heard: std::rc::Rc<std::cell::RefCell<Vec<OverlayCommand>>>,
+    }
+    impl Overlay for Recorder {
+        fn priority(&self) -> i32 {
+            250
+        }
+        fn visible(&self) -> bool {
+            self.open.get()
+        }
+        fn docks_left(&self) -> bool {
+            true
+        }
+        fn on_key(&mut self, _: &KeyInput, _: &mut AppCtx) -> Handled {
+            Handled::Passthrough
+        }
+        fn on_command(&mut self, cmd: &OverlayCommand) -> Handled {
+            self.heard.borrow_mut().push(cmd.clone());
+            Handled::Consumed
+        }
+    }
+
+    /// R2 / D18: the frame's dock sync, against a real (headless) renderer at scale 2.
+    #[test]
+    fn the_dock_sync_reserves_the_band_tells_the_tree_and_follows_the_folder() {
+        let Some(mut r) = renderer::testing::headless_scaled(
+            2400,
+            1000,
+            2.0,
+            &common::config::Config::default(),
+            "the dock sync",
+        ) else {
+            return;
+        };
+        let open = std::rc::Rc::new(std::cell::Cell::new(false));
+        let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut host = crate::seam::OverlayHost::default();
+        host.register(Box::new(Recorder {
+            open: open.clone(),
+            heard: heard.clone(),
+        }));
+        let mut sync = DockSync::default();
+        let take = || std::mem::take(&mut *heard.borrow_mut());
+        let (a, b) = (Path::new("/p/a"), Path::new("/p/b"));
+
+        // Closed: nothing is reserved and nothing is said.
+        let none = DockSyncOutcome::default();
+        assert_eq!(sync.sync(&mut r, &mut host, 1000.0, Some(a)), none);
+        assert!(!r.file_dock_open());
+        assert!(take().is_empty());
+
+        // The tree shows: its band is reserved, the grid narrows, and it hears the band.
+        open.set(true);
+        let cols = r.grid_size().0;
+        let out = sync.sync(&mut r, &mut host, 1000.0, Some(a));
+        assert_eq!(
+            out,
+            DockSyncOutcome {
+                refit: true,
+                redraw: true
+            }
+        );
+        assert!(r.file_dock_open());
+        assert!(r.grid_size().0 < cols);
+        let band = DockGeom {
+            x: r.sidebar_band(),
+            w: r.left_dock(),
+            h: 1000.0,
+            scale: 2.0,
+        };
+        assert_eq!((band.x, band.w), (680.0, 600.0));
+        // The first folder is the one it opened on: recorded, not sent.
+        assert_eq!(take(), vec![OverlayCommand::DockGeometry(band)]);
+
+        // A steady frame: nothing to do and nothing said.
+        assert_eq!(sync.sync(&mut r, &mut host, 1000.0, Some(a)), none);
+        assert!(take().is_empty());
+
+        // The window grows taller: the band moved, so the tree hears it, with no refit.
+        assert_eq!(sync.sync(&mut r, &mut host, 1200.0, Some(a)), none);
+        let taller = DockGeom { h: 1200.0, ..band };
+        assert_eq!(take(), vec![OverlayCommand::DockGeometry(taller)]);
+
+        // A `cd`: the tree follows, once.
+        let out = sync.sync(&mut r, &mut host, 1200.0, Some(b));
+        assert_eq!(
+            out,
+            DockSyncOutcome {
+                refit: false,
+                redraw: true
+            }
+        );
+        assert_eq!(take(), vec![OverlayCommand::FollowCwd(b.to_path_buf())]);
+        assert_eq!(sync.sync(&mut r, &mut host, 1200.0, Some(b)), none);
+
+        // The tree closes: the band is given back, and a zero band is never sent.
+        open.set(false);
+        let out = sync.sync(&mut r, &mut host, 1200.0, Some(a));
+        assert_eq!(
+            out,
+            DockSyncOutcome {
+                refit: true,
+                redraw: true
+            }
+        );
+        assert!(!r.file_dock_open());
+        assert_eq!(r.grid_size().0, cols);
+        assert!(take().is_empty());
+    }
+
     #[test]
     fn follow_cwd_sends_each_move_once_and_forgets_on_close() {
         let (a, b) = (Path::new("/a"), Path::new("/b"));

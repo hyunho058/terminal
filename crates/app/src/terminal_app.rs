@@ -297,12 +297,8 @@ struct Running {
     /// While this is `Some`, the resize owns the pointer: `CursorMoved` drives the width
     /// and skips hover resolution, and `CursorLeft` does not end the gesture.
     resize_drag: Option<ResizeDrag>,
-    /// The file-tree dock's band as last sent to the overlays (file-tree-browser R2), so
-    /// `sync_file_dock` sends it only when it moves.
-    dock_geom: Option<renderer::file_dock::DockGeom>,
-    /// The active tab's folder the open dock last stood for (file-tree-browser D18), so
-    /// `sync_file_dock` tells the tree only when a `cd` or a tab switch moves it.
-    dock_cwd: Option<PathBuf>,
+    /// The dock's band and folder as last sent to the tree (file-tree-browser R2, D18).
+    dock: crate::tree_view::DockSync,
     /// Where the sidebar size is persisted (tab-resize D2). `None` when the platform gave
     /// us no config directory — the session then works normally but does not remember.
     config_path: Option<PathBuf>,
@@ -557,8 +553,7 @@ impl App {
             mouse_reported: None,
             cursor_icon: CursorIcon::Default,
             resize_drag: None,
-            dock_geom: None,
-            dock_cwd: None,
+            dock: crate::tree_view::DockSync::default(),
             config_path,
             written_sidebar: Vec::new(),
             written_monitor: Vec::new(),
@@ -930,11 +925,7 @@ impl Running {
         let mut ctx = AppCtx::new(&mut probe, count, active, cwd)
             .with_active_tab(active_tab, None)
             .with_shell_pid(shell_pid);
-        let handled = match owner {
-            PointerOwner::Graph => self.overlays.press_covering(p, &mut ctx),
-            PointerOwner::Dock => self.overlays.press_dock(p, &mut ctx),
-            _ => self.overlays.press(p, &mut ctx),
-        };
+        let handled = self.overlays.press_owned(owner, p, &mut ctx);
         let requests = ctx.take_requests();
         if probe.wrote() {
             self.snap_active_after_input();
@@ -962,51 +953,19 @@ impl Running {
             self.renderer.sidebar_band(),
             self.renderer.left_dock(),
         );
-        let in_sidebar =
-            sidebar_layout::hit_test(p, self.scroll, &self.sidebar_input(), self.collapsed())
-                .is_some();
+        let in_sidebar = sidebar_layout::hit_test(
+            p,
+            self.scroll,
+            &self.sidebar_input(),
+            self.renderer.sidebar_band_empty(),
+        )
+        .is_some();
         input::pointer_owner(
             self.overlays.covering_visible(),
             in_monitor_band,
             in_dock,
             in_sidebar,
         )
-    }
-
-    /// Keep the file-tree dock's band in step with the tree (file-tree-browser R2): reserve
-    /// it while the tree is showing, refit the grid when that moves its columns, and tell
-    /// the tree where its band is whenever that changes. Called at the top of every frame,
-    /// so every way of opening or closing the tree, and every resize, sidebar drag or
-    /// collapse that moves the band, reaches it before the frame is drawn.
-    fn sync_file_dock(&mut self) {
-        let want = self.overlays.left_dock_visible();
-        if want != self.renderer.file_dock_open() {
-            let before = self.renderer.grid_size();
-            self.renderer.set_file_dock_open(want);
-            if input::needs_refit(before, self.renderer.grid_size()) {
-                crate::settings::refit(&self.renderer, &mut self.tabs);
-            }
-            self.redraw();
-        }
-        let geom = renderer::file_dock::DockGeom {
-            x: self.renderer.sidebar_band(),
-            w: self.renderer.left_dock(),
-            h: self.window.inner_size().height as f32,
-            scale: self.renderer.scale_factor() as f32,
-        };
-        if geom.w > 0.0 && self.dock_geom != Some(geom) {
-            self.dock_geom = Some(geom);
-            self.overlays.command(&OverlayCommand::DockGeometry(geom));
-        }
-        // D18: the open tree follows the active tab's folder. Read from the published
-        // snapshot only, never the pid lookup `active_cwd` falls back to, because this runs
-        // every frame.
-        let id = self.tabs.active().id;
-        let now = self.tabmeta_snapshot.get(id).and_then(|m| m.cwd.as_deref());
-        if let Some(cwd) = crate::tree_view::follow_cwd(&mut self.dock_cwd, want, now) {
-            self.overlays.command(&OverlayCommand::FollowCwd(cwd));
-            self.redraw();
-        }
     }
 
     /// Apply the tab mutations recorded during dispatch (sticky-tab-title R1.4/R3.6),
@@ -1490,12 +1449,6 @@ impl Running {
         }
     }
 
-    /// Whether the sidebar is collapsed — the renderer's inset is the single source of
-    /// truth (D5), so the app stores no boolean.
-    fn collapsed(&self) -> bool {
-        self.renderer.sidebar_band() <= 0.0
-    }
-
     /// Publish the scroll offset (and the header height) to the row layer so the drawn
     /// cards and the hit-test move together (D10). `list_top` is byte-identical to what
     /// the chrome layer writes, so the two writers cannot clobber each other.
@@ -1897,7 +1850,7 @@ impl Running {
 
         // Collapse / re-expand mid-gesture on the RAW width (D12/R4.4), before applying
         // the clamped one — the mode change is what makes the width meaningful.
-        let collapsed = self.collapsed();
+        let collapsed = self.renderer.sidebar_band_empty();
         let next = input::next_collapsed(raw, collapsed);
         if next != collapsed {
             self.renderer.set_sidebar_collapsed(next);
@@ -1942,7 +1895,7 @@ impl Running {
     /// button edge) and the resolved card index to the row layer (region-debounced).
     fn refresh_hover(&mut self) {
         let inp = self.sidebar_input();
-        let collapsed = self.collapsed();
+        let collapsed = self.renderer.sidebar_band_empty();
         self.chrome_handle
             .set_cursor(Some([self.last_cursor.0 as f32, self.last_cursor.1 as f32]));
         // ONE hit_test feeds every hover output (D8, extended by tab-resize D11/R2.3):
@@ -2489,7 +2442,7 @@ impl Running {
         // restart-as-escape-hatch, and D12 makes an accidental collapse a one-flick
         // gesture, so a hidden sidebar must be reachable without hunting for a 28px button.
         if is_sidebar_toggle_chord(&input.key, &input.mods) {
-            let collapsed = self.collapsed();
+            let collapsed = self.renderer.sidebar_band_empty();
             self.toggle_sidebar(!collapsed); // persists, like every other entry point
             return true;
         }
@@ -2977,7 +2930,7 @@ impl ApplicationHandler<UserEvent> for App {
                     // app performs no geometry (SD2). Cards + new-tab route through the same
                     // path as chords (D2); hide/restore toggle; inert regions are swallowed.
                     let inp = inner.sidebar_input();
-                    let collapsed = inner.collapsed();
+                    let collapsed = inner.renderer.sidebar_band_empty();
                     let action = sidebar_press(inner.last_cursor, &inp, inner.scroll, collapsed);
                     // Every press disarms the link gesture first (hyperlinks D22); only
                     // the grid fallthrough below re-arms it. A ⌘-click the sidebar claims
@@ -3260,7 +3213,7 @@ impl ApplicationHandler<UserEvent> for App {
                     MouseScrollDelta::PixelDelta(p) => WheelDelta::Pixels(p.y as f32),
                 };
                 let inp = inner.sidebar_input();
-                let collapsed = inner.collapsed();
+                let collapsed = inner.renderer.sidebar_band_empty();
                 // ONE ordered hit-test owns the routing (terminal-scroll D1). `None` is
                 // the grid — which deliberately includes the band above `top_inset`
                 // (`cursor_cell` would reject it, making a visible strip inert for no
@@ -3426,7 +3379,23 @@ impl ApplicationHandler<UserEvent> for App {
             }
 
             WindowEvent::RedrawRequested => {
-                inner.sync_file_dock();
+                // The file-tree dock, kept in step before anything is drawn
+                // (`DockSync::sync`, where the decisions are tested).
+                let window_h = inner.window.inner_size().height as f32;
+                let id = inner.tabs.active().id;
+                let cwd = inner
+                    .tabmeta_snapshot
+                    .get(id)
+                    .and_then(|m| m.cwd.as_deref());
+                let dock = inner
+                    .dock
+                    .sync(&mut inner.renderer, &mut inner.overlays, window_h, cwd);
+                if dock.refit {
+                    crate::settings::refit(&inner.renderer, &mut inner.tabs);
+                }
+                if dock.redraw {
+                    inner.redraw();
+                }
                 // Re-clone the grid only on a real content change (D7). On an idle
                 // continuous frame `snapshot_dirty` is false, so we reuse the cached
                 // snapshot — the renderer then sees an equal snapshot and skips the
@@ -4072,6 +4041,88 @@ mod tests {
             &model,
             &[(TabId(1), true, Some(Question))]
         ));
+    }
+
+    #[test]
+    fn the_file_tree_dock_is_wired_where_no_test_can_call() {
+        // file-tree-browser R2 / D9 / D18 — the joins inside `window_event` and `Running`,
+        // which need a window and so are reachable by no test, the precedent of
+        // `the_dialog_level_is_wired_where_no_test_can_call`. The decisions behind them are
+        // tested where they live: `OverlayHost::press_owned` and `wheel_dock` (seam.rs),
+        // `DockSync::sync` (tree_view.rs), `Renderer::sidebar_band_empty`. Comments and all
+        // whitespace are stripped, so a join cannot survive as prose or by reformatting.
+        let src = include_str!("terminal_app.rs");
+        let (production, _) = src
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("terminal_app.rs has a test module to split on");
+        let code: String = production
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(l))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .split_whitespace()
+            .collect();
+        let flat = |s: &str| s.split_whitespace().collect::<String>();
+        // The arm that starts with `head`, up to the next `WindowEvent::` arm.
+        let arm = |head: &str| -> String {
+            let rest = code
+                .split_once(&flat(head))
+                .unwrap_or_else(|| panic!("{head} exists"))
+                .1;
+            rest.split_once("WindowEvent::")
+                .map_or(rest, |(a, _)| a)
+                .to_owned()
+        };
+
+        let press =
+            arm("WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => {");
+        for join in [
+            // A press in the dock's band is the dock's alone, and applies what it asked for.
+            "if owner == PointerOwner::Dock { let (_, requests) = \
+             inner.press_overlays(p, PointerOwner::Dock); if !inner.apply_requests(requests) \
+             { event_loop.exit(); return; } inner.window.request_redraw(); return; } \
+             inner.overlays.press_elsewhere();",
+            "if owner == PointerOwner::Graph { let (_, requests) = \
+             inner.press_overlays(p, PointerOwner::Graph);",
+            "if owner == PointerOwner::Monitor { let (handled, requests) = \
+             inner.press_overlays(p, PointerOwner::Monitor);",
+        ] {
+            assert!(press.contains(&flat(join)), "the press arm lost `{join}`");
+        }
+        let wheel = arm("WindowEvent::MouseWheel { delta, .. } => {");
+        let join = "} else if owner == PointerOwner::Dock { if inner.overlays.wheel_dock(wd, \
+                    cell_h) == Handled::Consumed { inner.window.request_redraw(); }";
+        assert!(wheel.contains(&flat(join)), "the wheel arm lost `{join}`");
+        let frame = arm("WindowEvent::RedrawRequested => {");
+        let join = "let dock = inner.dock.sync(&mut inner.renderer, &mut inner.overlays, \
+                    window_h, cwd); if dock.refit { crate::settings::refit(&inner.renderer, \
+                    &mut inner.tabs); } if dock.redraw { inner.redraw(); }";
+        assert!(frame.contains(&flat(join)), "the frame lost `{join}`");
+
+        for (sig, join) in [
+            (
+                "fn press_overlays(",
+                "let handled = self.overlays.press_owned(owner, p, &mut ctx);",
+            ),
+            (
+                "fn apply_requests(",
+                "AppRequest::OpenFile(path) => { let cells = self.window_cells(); \
+                 self.overlays.command(&OverlayCommand::OpenFile { path, line: None, col: \
+                 None, cells, }); self.redraw(); }",
+            ),
+            (
+                "fn begin_resize(",
+                "ResizeEdge::Sidebar => self.renderer.sidebar_band(),",
+            ),
+        ] {
+            let body = code
+                .split_once(&flat(sig))
+                .unwrap_or_else(|| panic!("{sig} exists"))
+                .1
+                .split_once("fn")
+                .map_or("", |(a, _)| a);
+            assert!(body.contains(&flat(join)), "{sig} lost `{join}`");
+        }
     }
 
     #[test]

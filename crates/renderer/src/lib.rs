@@ -729,6 +729,14 @@ impl Renderer {
         self.sidebar_band
     }
 
+    /// Whether the sidebar draws as collapsed (D5): its own band is empty. That is
+    /// [`sidebar_collapsed`](Renderer::sidebar_collapsed), and also a configured width of 0.
+    /// Not the inset, which keeps the file-tree dock's band while the sidebar is collapsed
+    /// beside it. The single source of truth, so the app stores no boolean.
+    pub fn sidebar_band_empty(&self) -> bool {
+        self.sidebar_band <= 0.0
+    }
+
     /// The file-tree dock's band in physical px, right of the sidebar's: `0.0` while it
     /// is closed, or while the window is too narrow to keep the terminal's
     /// [`MIN_TERMINAL_COLS`] beside it (file-tree-browser R2).
